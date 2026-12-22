@@ -63,6 +63,8 @@ export function mockRam(root: Identity, id: () => string) {
   const policies = new Map<string, MockPolicy>();
   const system = new Map<string, RamPolicyDocument>();
   const sessions = new Map<string, Identity & { expires: number }>();
+  /** The most rows in one answer to ListPolicies. */
+  const limits = { page: 1000 };
   const get = <T>(rows: Map<string, T>, name: string, kind: string): T => {
     const row = rows.get(name);
     if (!row) throw missing(kind);
@@ -289,6 +291,33 @@ export function mockRam(root: Identity, id: () => string) {
         policies.delete(p.PolicyName);
         return {};
       }
+      case "ListPolicies": {
+        const kinds = { Custom: policies, System: system };
+        const all = Object.entries(kinds).flatMap(([PolicyType, rows]) =>
+          p.PolicyType && p.PolicyType !== PolicyType
+            ? []
+            : [...rows.keys()].map((PolicyName) => ({ PolicyType, PolicyName })),
+        );
+        const from = Number(p.Marker ?? 0);
+        const to = from + Math.min(Number(p.MaxItems ?? 100), limits.page);
+        const IsTruncated = to < all.length;
+        return {
+          Policies: { Policy: all.slice(from, to) },
+          IsTruncated,
+          ...(IsTruncated ? { Marker: String(to) } : {}),
+        };
+      }
+      case "ListEntitiesForPolicy": {
+        const key = p.PolicyType + ":" + p.PolicyName;
+        if (p.PolicyType === "Custom") get(policies, p.PolicyName, "Policy");
+        const having = (rows: Map<string, Holder>) =>
+          [...rows].filter(([, holder]) => holder.attached.has(key)).map(([name]) => name);
+        return {
+          Roles: { Role: having(roles).map((RoleName) => ({ RoleName })) },
+          Users: { User: having(users).map((UserName) => ({ UserName })) },
+          Groups: { Group: having(groups).map((GroupName) => ({ GroupName })) },
+        };
+      }
       case "ListPoliciesForRole":
       case "ListPoliciesForGroup":
       case "ListPoliciesForUser": {
@@ -414,6 +443,7 @@ export function mockRam(root: Identity, id: () => string) {
     groups,
     policies,
     system,
+    limits,
     identify,
     allows,
     trusts,

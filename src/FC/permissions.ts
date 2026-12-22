@@ -7,9 +7,11 @@ import {
   getRole,
   grantBound,
   listBound,
+  listCustomPolicies,
   policyText,
   putRole,
   readBound,
+  removeFromRoles,
   removeRole,
   restoreBound,
   revokeBound,
@@ -31,17 +33,19 @@ export interface FunctionPermissions extends BoundPolicy {
 
 /** What Alchemy calls the things in RAM that belong to one function. */
 export interface PermissionNames {
-  /** What the name of every policy of the function starts with. */
-  policyPrefix: string;
+  /** The name of every policy of the function is this one, or adds a dash and more to it. */
+  policy: string;
   /** The role of a function that names none. */
   managedRole: string;
 }
 export const permissionNames = Effect.fn(function* (id: string, instanceId: string) {
   return {
-    policyPrefix: (yield* physical(id + "-bindings", instanceId)) + "-",
+    policy: yield* physical(id + "-bindings", instanceId),
     managedRole: yield* physical(id + "-role", instanceId),
   };
 });
+const belongsTo = (names: PermissionNames) => (policyName: string) =>
+  policyName === names.policy || policyName.startsWith(names.policy + "-");
 /**
  * The policy for these statements on this role. Another role or other statements
  * make another name, so a deployment never writes over a policy in use.
@@ -53,7 +57,7 @@ export const policyNameFor = (
 ) =>
   checked(() => {
     const text = canonicalizePolicyDocument(policyFromStatements(statements));
-    return names.policyPrefix + [roleName, text].map((s) => sha256(s).slice(0, 8)).join("-");
+    return [names.policy, ...[roleName, text].map((s) => sha256(s).slice(0, 8))].join("-");
   });
 
 const putManagedRole = (c: Client, roleName: string) =>
@@ -79,13 +83,28 @@ const rejected = (cause: Cause.Cause<unknown>) =>
   cause.reasons.every((reason) => reason._tag === "Fail" && isRejection(reason.error));
 
 /**
+ * Look for something that a failed deployment may have left. Nothing says that it is
+ * there, so a caller without permission to look gets a warning and goes on. That way
+ * a function without bindings needs no access to RAM.
+ */
+const ifAllowed =
+  (where: string) =>
+  <A, R>(look: Effect.Effect<A, AliyunError, R>) =>
+    look.pipe(
+      Effect.catchIf(
+        (e) => e instanceof AliyunApiError && e.status === 403,
+        (e) =>
+          Effect.logWarning(
+            `Could not look ${where} for permissions that a failed deployment may have left: ${e.message}`,
+          ).pipe(Effect.as(undefined)),
+      ),
+    );
+
+/**
  * Delete what a function no longer needs: the policy in `old`, and every policy
  * that a deployment without a clear end left on the same role, on the role in
  * `keep`, or on one of `roles`. The policy and the role in `keep` stay. Any other
  * role goes when Alchemy created it for the function.
- *
- * Nothing says that there is anything on `roles`. So a caller without permission
- * to look there gets a warning, and a function without bindings needs no RAM access.
  */
 export const removePermissions = Effect.fn(function* (
   c: Client,
@@ -97,21 +116,34 @@ export const removePermissions = Effect.fn(function* (
     if (!roleName) continue;
     const isOld = roleName === old?.roleName;
     const known = isOld || roleName === keep?.roleName;
-    const found = yield* listBound(c, roleName, names.policyPrefix).pipe(
-      Effect.catchIf(
-        (e) => !known && e instanceof AliyunApiError && e.status === 403,
-        (e) =>
-          Effect.logWarning(
-            `Could not look for permissions that a failed deployment may have left on RAM role ${roleName}: ${e.message}`,
-          ).pipe(Effect.as(undefined)),
-      ),
-    );
-    const policies = new Set([...(isOld ? [old.policyName] : []), ...(found ?? [])]);
+    const look = listBound(c, roleName);
+    const found = yield* known ? look : look.pipe(ifAllowed("on RAM role " + roleName));
+    const policies = new Set([
+      ...(isOld ? [old.policyName] : []),
+      ...(found ?? []).filter(belongsTo(names)),
+    ]);
     if (keep) policies.delete(keep.policyName);
     for (const policyName of policies) yield* revokeBound(c, { roleName, policyName });
     const managed = (isOld && old.managedRole) || roleName === names.managedRole;
     if (found && managed && roleName !== keep?.roleName) yield* removeRole(c, roleName);
   }
+});
+/**
+ * Delete everything in RAM that belongs to a function that is gone. After what is
+ * on the roles it may have had, the policies of the account show the rest: one that
+ * an earlier attempt detached and could not delete, or one on a role that neither
+ * state nor the props name any more.
+ */
+export const removeAllPermissions = Effect.fn(function* (
+  c: Client,
+  names: PermissionNames,
+  options: { old?: FunctionPermissions; roles: readonly string[] },
+) {
+  yield* removePermissions(c, names, options);
+  const look = listCustomPolicies(c);
+  const found = yield* options.old ? look : look.pipe(ifAllowed("in the RAM policies"));
+  for (const policyName of (found ?? []).filter(belongsTo(names)))
+    yield* removeFromRoles(c, policyName);
 });
 
 /**

@@ -43,6 +43,10 @@ const attachedSchema = z.object({
     Policy: z.array(z.object({ PolicyName: z.string(), PolicyType: z.string() })).default([]),
   }),
 });
+const policiesSchema = attachedSchema.extend({ IsTruncated: z.boolean(), Marker: text });
+const entitiesSchema = z.object({
+  Roles: z.object({ Role: z.array(z.object({ RoleName: z.string() })).default([]) }),
+});
 const roleSchema = z.object({
   Role: z.object({
     RoleId: z.string(),
@@ -329,15 +333,46 @@ export const readBound = Effect.fn(function* (c: Client, bound: BoundPolicy) {
     attached: yield* isAttached(c, boundTo(bound), boundPolicy(bound)),
   };
 });
-/** The names on a role that start with `prefix`, or undefined when there is no such role. */
-export const listBound = (c: Client, roleName: string, prefix: string) =>
+const customNames = (policies: { PolicyName: string; PolicyType: string }[]) =>
+  policies.filter((p) => p.PolicyType === "Custom").map((p) => p.PolicyName);
+/** The names of the custom policies on a role, or undefined when there is no such role. */
+export const listBound = (c: Client, roleName: string) =>
   attachedTo(c, { kind: "Role", name: roleName }).pipe(
-    Effect.map((attached) =>
-      attached
-        ?.filter((p) => p.PolicyType === "Custom" && p.PolicyName.startsWith(prefix))
-        .map((p) => p.PolicyName),
+    Effect.map((attached) => attached && customNames(attached)),
+  );
+/** The names of all custom policies of the account, attached or not. */
+export const listCustomPolicies = Effect.fn(function* (c: Client) {
+  const names: string[] = [];
+  let marker: string | undefined;
+  while (true) {
+    const page = yield* c.rpc(
+      "ram",
+      "ListPolicies",
+      { PolicyType: "Custom", MaxItems: 1000, Marker: marker },
+      policiesSchema,
+    );
+    names.push(...customNames(page.Policies.Policy));
+    if (!page.IsTruncated) return names;
+    if (!page.Marker || page.Marker === marker)
+      return yield* invalid("RAM lists more policies and does not say where to go on");
+    marker = page.Marker;
+  }
+});
+/** Detach a custom policy from every role that has it, and delete it. */
+export const removeFromRoles = Effect.fn(function* (c: Client, policyName: string) {
+  const policy: PolicyRef = { policyName, policyType: "Custom" };
+  const entities = yield* optional(
+    c.rpc(
+      "ram",
+      "ListEntitiesForPolicy",
+      { PolicyName: policyName, PolicyType: "Custom" },
+      entitiesSchema,
     ),
   );
+  for (const { RoleName } of entities?.Roles.Role ?? [])
+    yield* detachPolicy(c, { kind: "Role", name: RoleName }, policy);
+  yield* removePolicy(c, policyName);
+});
 /** Put the statements in the bound policy and attach it. RAM has no inline policies. */
 export const grantBound = Effect.fn(function* (
   c: Client,

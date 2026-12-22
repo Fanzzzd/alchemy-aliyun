@@ -47,6 +47,7 @@ export const RESOURCES = {
       `GetFunction GET ${FUNCTION}`,
       `UpdateFunction PUT ${FUNCTION}`,
       `DeleteFunction DELETE ${FUNCTION}`,
+      "ListPolicies POST /?Format=JSON",
       "ListPoliciesForRole POST /?Format=JSON",
       "TagResources POST /2023-03-30/tags-v2",
       "UntagResources DELETE /2023-03-30/tags-v2?ResourceId=%5B%22acs%3Afc%3A{region}%3A123456%3Afunctions%2Faudit%22%5D&ResourceType=function&TagKey=%5B%22old%22%5D",

@@ -39,6 +39,8 @@ const appWith = () => {
     functionName: "app" as string | undefined,
     /** Name the role by its ARN, as for a role that another stack owns. */
     byArn: false,
+    /** Whether the function is in the stack. The bucket and the roles always are. */
+    present: true,
   };
   const stack = Effect.gen(function* () {
     const bucket = yield* OSS.Bucket("Uploads", { bucketName: "uploads-test" });
@@ -47,6 +49,7 @@ const appWith = () => {
       blue: yield* RAM.Role("Blue", { roleName: "blue", trustService }),
       green: yield* RAM.Role("Green", { roleName: "green", trustService }),
     };
+    if (!current.present) return;
     yield* FC.Function(
       "App",
       Effect.gen(function* () {
@@ -480,6 +483,12 @@ describe("a function that gets its first binding on a role it already has", () =
 
 describe("a function that is destroyed while state knows no permissions", () => {
   const gone = { roles: {}, policies: {} };
+  /** Add policies that are not the app's. */
+  const addPolicies = (w: World, names: string[]) => {
+    const version = { VersionId: "v1", IsDefaultVersion: true, PolicyDocument: "{}" };
+    for (const name of names)
+      w.cloud.ram.policies.set(name, { Description: "", versions: [version], published: 1 });
+  };
   /** A running function without bindings, whose first binding ended without a clear answer. */
   const unclear = async (w: World, change: Partial<ReturnType<typeof appWith>["current"]> = {}) => {
     const app = appWith();
@@ -521,13 +530,70 @@ describe("a function that is destroyed while state knows no permissions", () => 
   it(
     "leaves every other policy on the role alone",
     inCloud(async (w) => {
-      await unclear(w, { role: "blue" });
-      const others = ["Custom:shared", "System:AliyunLogFullAccess"];
-      for (const policy of others) w.cloud.ram.roles.get("blue")?.attached.add(policy);
-      // The same stack without the function.
-      await w.deploy(RAM.Role("Blue", { roleName: "blue", trustService: "fc.aliyuncs.com" }));
+      const { current, stack } = await unclear(w, { role: "blue" });
+      // The policies of other functions differ only in the end of their names.
+      const [own] = w.cloud.ram.policies.keys();
+      const [, base] = /^(.+)-\w{8}-\w{8}$/.exec(own) ?? [];
+      const others = [base.slice(0, -1), base.slice(0, -1) + "0-12345678-12345678", "shared"];
+      addPolicies(w, others);
+      const attached = [...others.map((name) => "Custom:" + name), "System:AliyunLogFullAccess"];
+      for (const policy of attached) w.cloud.ram.roles.get("blue")?.attached.add(policy);
+      current.present = false;
+      await w.deploy(stack);
       expect(w.cloud.fc.size).toBe(0);
-      expect(permissions(w)).toEqual({ roles: { blue: others }, policies: {} });
+      expect([...w.cloud.ram.policies.keys()]).toEqual(others);
+      expect([...(w.cloud.ram.roles.get("blue")?.attached ?? [])]).toEqual(attached);
+    }),
+  );
+  it.each<["blue" | undefined, number]>([
+    [undefined, 1],
+    ["blue", 1],
+    ["blue", 1000],
+  ])("finds a policy again that it could detach and not delete, on role %s", (role, page) =>
+    inCloud(async (w) => {
+      const { stack } = await unclear(w, { role });
+      w.cloud.ram.limits.page = page;
+      // The policies of the account fill more than one page.
+      const others = ["another", "one-more"];
+      const [[own, policy]] = w.cloud.ram.policies;
+      w.cloud.ram.policies.delete(own);
+      addPolicies(w, others);
+      w.cloud.ram.policies.set(own, policy);
+
+      w.cloud.faults.set("DeletePolicy", [broken]);
+      await expect(w.destroy(stack)).rejects.toThrow(/DeletePolicy failed \(500/);
+      expect(w.cloud.fc.size).toBe(0);
+      // It is on no role any more, and state never knew it.
+      expect([...w.cloud.ram.policies.keys()]).toContain(own);
+      expect([...w.cloud.ram.roles.values()].flatMap((r) => [...r.attached])).toEqual([]);
+
+      const since = w.cloud.actions.length;
+      await w.destroy(stack);
+      expect(w.cloud.ram.roles.size).toBe(0);
+      expect([...w.cloud.ram.policies.keys()]).toEqual(others);
+      const pages = w.cloud.actions.slice(since).filter((a) => a === "ListPolicies");
+      expect(pages).toHaveLength(page === 1 ? 3 : 1);
+    })(),
+  );
+  it(
+    "finds a policy on a role that nothing names any more",
+    inCloud(async (w) => {
+      const { current, stack } = appWith();
+      current.role = "blue";
+      await w.deploy(stack);
+      // A move to green ends without a clear answer, and the app goes back to blue.
+      current.role = "green";
+      w.cloud.faults.set("UpdateFunction", [broken, conflict]);
+      Object.assign(rowOf(w), { lastUpdateStatus: "InProgress" });
+      await expect(w.deploy(stack)).rejects.toThrow(/409/);
+      Object.assign(rowOf(w), { lastUpdateStatus: "Successful" });
+      current.role = "blue";
+      await w.deploy(stack);
+      expect(permissions(w).roles.green).toHaveLength(1);
+
+      current.present = false;
+      await w.deploy(stack);
+      expect(permissions(w)).toEqual({ roles: { blue: [], green: [] }, policies: {} });
     }),
   );
   it(
@@ -538,8 +604,10 @@ describe("a function that is destroyed while state knows no permissions", () => 
       await w.deploy(stack);
       const denied = { status: 403, code: "NoPermission" };
       w.cloud.faults.set("ListPoliciesForRole", [denied, denied]);
+      w.cloud.faults.set("ListPolicies", [denied]);
       await w.destroy(stack);
       expect(w.cloud.faults.get("ListPoliciesForRole")).toEqual([]);
+      expect(w.cloud.faults.get("ListPolicies")).toEqual([]);
       expect(w.cloud.fc.size).toBe(0);
       expect(permissions(w)).toEqual(gone);
     }),
@@ -557,16 +625,17 @@ describe("a function that is destroyed while state knows no permissions", () => 
       expect(permissions(w)).toEqual(gone);
     })(),
   );
-  it(
-    "fails when it may not look at a role that state knows",
-    inCloud(async (w) => {
-      const { stack } = appWith();
-      await w.deploy(stack);
-      w.cloud.faults.set("ListPoliciesForRole", [{ status: 403, code: "NoPermission" }]);
-      await expect(w.destroy(stack)).rejects.toThrow(/ListPoliciesForRole/);
-      await w.destroy(stack);
-      expect(permissions(w)).toEqual(gone);
-    }),
+  it.each(["ListPoliciesForRole", "ListPolicies"])(
+    "fails without the permission %s when state knows of a policy",
+    (action) =>
+      inCloud(async (w) => {
+        const { stack } = appWith();
+        await w.deploy(stack);
+        w.cloud.faults.set(action, [{ status: 403, code: "NoPermission" }]);
+        await expect(w.destroy(stack)).rejects.toThrow(action + " failed (403");
+        await w.destroy(stack);
+        expect(permissions(w)).toEqual(gone);
+      })(),
   );
 });
 

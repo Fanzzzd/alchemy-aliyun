@@ -45,9 +45,10 @@ function fakeCloud(region) {
     answer(method === "HEAD" ? null : JSON.stringify({ Code, Message: "missing" }), 404);
 
   const rpc = (action, body) => {
-    // There are no roles here.
+    // There are no roles and no policies here.
     if (action === "ListPoliciesForRole" && textOf(body).includes("RoleName="))
       return missing("POST", "EntityNotExist.Role");
+    if (action === "ListPolicies") return answer('{"Policies":{"Policy":[]},"IsTruncated":false}');
     return answer(JSON.stringify(action === "GetCallerIdentity" ? { AccountId: ACCOUNT } : {}));
   };
   const fc = ({ method, path, body }) => {

@@ -15,6 +15,7 @@ import { endpointHost, type AliyunRegion } from "../Region.js";
 import {
   permissionNames,
   policyNameFor,
+  removeAllPermissions,
   removePermissions,
   withPermissions,
   type FunctionPermissions,
@@ -356,7 +357,7 @@ export const functionProvider = provider(Function, (client) => ({
       const roles = yield* Effect.forEach([olds, { role: live?.role ?? undefined }], (p) =>
         Effect.option(declaredRole(p)),
       );
-      yield* removePermissions(c, names, {
+      yield* removeAllPermissions(c, names, {
         old: output.ramBinding,
         roles: [
           names.managedRole,
