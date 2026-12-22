@@ -1,12 +1,24 @@
 import { Resource } from "alchemy/Resource";
 import { Unowned } from "alchemy/AdoptPolicy";
 import { deepEqual, isResolved } from "alchemy/Diff";
+import { envStrings } from "alchemy/RuntimeContext";
 import { Effect, Redacted } from "effect";
 import { z } from "zod";
-import { physical, provider, optional, replacement } from "../Lifecycle.js";
-import { invalid, poll } from "../Errors.js";
+import { parseAcsArn } from "../Arn.js";
+import { physical, provider, optional, replacement, withBindings } from "../Lifecycle.js";
+import { checked, invalid, poll } from "../Errors.js";
 import type { Client } from "../Protocol/client.js";
 import { sha256 } from "../Protocol/common.js";
+import {
+  detachBound,
+  grantBound,
+  putRole,
+  removeRole,
+  revokeBound,
+  trustServices,
+  type BoundPolicy,
+} from "../RAM/api.js";
+import type { RamPolicyStatement } from "../RAM/PolicyDocument.js";
 import { endpointHost, type AliyunRegion } from "../Region.js";
 
 type Code =
@@ -57,8 +69,21 @@ export interface FunctionProps {
     enableRequestMetrics?: boolean;
     enableInstanceMetrics?: boolean;
   };
+  /** ARN of the RAM role the function runs as. Use {@link ramRole} for a role in the stack. */
   role?: string;
+  /**
+   * The RAM role the function runs as, such as an `Aliyun.RAM.Role`. Bindings
+   * put their permissions on it. Without a role, the first binding creates one
+   * that only Function Compute may assume.
+   */
+  ramRole?: { roleName: string; arn: string };
   tags?: Record<string, string>;
+}
+/** What a binding attaches to a function. */
+export interface FunctionBinding {
+  policyStatements?: RamPolicyStatement[];
+  /** Merged under `environmentVariables`, which wins. */
+  env?: Record<string, unknown>;
 }
 const schema = z.object({
   functionName: z.string(),
@@ -78,8 +103,14 @@ type Attributes = Omit<z.infer<typeof schema>, "functionArn" | "codeChecksum"> &
   region: string;
   codeChecksum: string;
   cnameTarget: string;
+  /** The RAM policy, and possibly the role, that bindings created. */
+  ramBinding?: BoundPolicy & {
+    roleArn: string;
+    /** Whether Alchemy created the role and deletes it with the function. */
+    managedRole: boolean;
+  };
 };
-export type Function = Resource<"Aliyun.FC.Function", FunctionProps, Attributes>;
+export type Function = Resource<"Aliyun.FC.Function", FunctionProps, Attributes, FunctionBinding>;
 export const Function = Resource<Function>("Aliyun.FC.Function");
 const zip = (s: string | Uint8Array) =>
   typeof s === "string" ? Buffer.from(s, "base64") : Buffer.from(s);
@@ -104,31 +135,52 @@ const get = Effect.fn(function* (c: Client, name: string) {
     codeChecksum: row.codeChecksum ?? "",
   };
 });
+/** The role that takes the permissions of bindings, when the props name one. */
+const declaredRole = (p: FunctionProps) =>
+  checked(() => {
+    if (p.ramRole || !p.role) return p.ramRole;
+    const { service, resource } = parseAcsArn(p.role);
+    if (service !== "ram" || !resource.startsWith("role/"))
+      throw invalid("Bindings need the role of a function to be the ARN of a RAM role");
+    return { roleName: resource.slice("role/".length), arn: p.role };
+  });
 export const functionProvider = provider(Function, (client) => ({
   stables: ["functionName", "functionId", "arn", "region", "cnameTarget"],
-  diff: ({ olds, news, output }) =>
+  diff: ({ olds, news, output, ...bindings }) =>
     Effect.gen(function* () {
-      const identity = yield* replacement({ client, olds, news, output }, ["functionName"]);
-      if (identity || !isResolved<FunctionProps>(news)) return identity;
+      const identity = yield* replacement<FunctionProps>({ client, olds, news, output }, [
+        "functionName",
+      ]);
+      if (identity || !isResolved<FunctionProps>(news)) return withBindings(identity, bindings);
       const comparable = (p: FunctionProps) => ({
         ...p,
         region: undefined,
         code: codeDigest(p.code),
+        // A role resource resolves to all of its attributes.
+        ramRole: p.ramRole && [p.ramRole.roleName, p.ramRole.arn],
       });
-      return {
-        action: deepEqual(comparable(olds), comparable(news)) ? "noop" : "update",
-      } satisfies import("alchemy/Diff").Diff;
+      const same = deepEqual(comparable(olds), comparable(news));
+      return withBindings({ action: same ? "noop" : "update" }, bindings);
     }),
   read: ({ output, olds }) =>
     Effect.gen(function* () {
       const name = output?.functionName ?? olds.functionName;
       if (!name) return;
       const live = yield* get(yield* client(output?.region ?? olds.region), name);
-      return live && !output ? Unowned(live) : live;
+      if (!live || !output) return live && Unowned(live);
+      return output.ramBinding ? { ...live, ramBinding: output.ramBinding } : live;
     }),
-  reconcile: ({ id, instanceId, news, olds, output }) =>
+  reconcile: ({ id, instanceId, news, olds, output, bindings }) =>
     Effect.gen(function* () {
-      const { region, functionName, environmentVariables = {}, code, tags = {}, ...fields } = news;
+      const {
+        region,
+        functionName,
+        environmentVariables = {},
+        code,
+        tags = {},
+        ramRole: _,
+        ...fields
+      } = news;
       const c = yield* client(region),
         name = output?.functionName ?? (yield* physical(id, instanceId, functionName));
       if (!/^[a-zA-Z_][\w-]{0,127}$/.test(name)) return yield* invalid("Invalid function name");
@@ -144,18 +196,47 @@ export const functionProvider = provider(Function, (client) => ({
         )
           return yield* invalid("crc64Checksum must be a decimal CRC-64 value");
       }
+      if (news.role && news.ramRole)
+        return yield* invalid("Set either role or ramRole on a function");
+      const statements = bindings.flatMap((b) => b.data.policyStatements ?? []);
+      const previous = output?.ramBinding;
+      let ramBinding: Attributes["ramBinding"];
+      // The role has its permissions before the function first runs with it.
+      if (statements.length) {
+        const declared = yield* declaredRole(news);
+        const role =
+          declared ??
+          (yield* putRole(c, {
+            roleName: yield* physical(id + "-role", instanceId),
+            trust: trustServices("fc.aliyuncs.com"),
+            description: "Created by Alchemy for one Function Compute function",
+          }));
+        ramBinding = {
+          roleName: role.roleName,
+          roleArn: role.arn,
+          policyName: previous?.policyName ?? (yield* physical(id + "-bindings", instanceId)),
+          managedRole: !declared,
+        };
+        yield* grantBound(c, ramBinding, statements);
+      }
+      const hadRole = Boolean(previous || olds?.role || olds?.ramRole);
       const labels = Object.entries(tags).map(([Key, Value]) => ({
         Key,
         Value,
       }));
       const payload = {
         ...fields,
-        environmentVariables: Object.fromEntries(
-          Object.entries(environmentVariables).map(([k, v]) => [
-            k,
-            Redacted.isRedacted(v) ? Redacted.value(v) : v,
-          ]),
-        ),
+        // An empty role takes the old one away. FC keeps a role left out of an update.
+        role: ramBinding?.roleArn ?? news.ramRole?.arn ?? news.role ?? (hadRole ? "" : undefined),
+        environmentVariables: {
+          ...Object.assign({}, ...bindings.map((b) => envStrings(b.data.env))),
+          ...Object.fromEntries(
+            Object.entries(environmentVariables).map(([k, v]) => [
+              k,
+              Redacted.isRedacted(v) ? Redacted.value(v) : v,
+            ]),
+          ),
+        },
         code:
           code && "zipFile" in code
             ? { zipFile: zip(code.zipFile).toString("base64") }
@@ -201,21 +282,23 @@ export const functionProvider = provider(Function, (client) => ({
       );
       if (!result || result.state === "Failed" || result.lastUpdateStatus === "Failed")
         return yield* invalid("FC function deployment failed");
-      return result;
+      // Take permissions away only after the function stopped using them.
+      if (previous) {
+        if (!ramBinding) yield* revokeBound(c, previous);
+        else if (previous.roleName !== ramBinding.roleName) yield* detachBound(c, previous);
+        if (previous.managedRole && previous.roleName !== ramBinding?.roleName)
+          yield* removeRole(c, previous.roleName);
+      }
+      return ramBinding ? { ...result, ramBinding } : result;
     }),
   delete: ({ output }) =>
-    client(output.region).pipe(
-      Effect.flatMap((c) =>
-        optional(
-          c.fc(
-            "DeleteFunction",
-            "DELETE",
-            path + "/" + output.functionName,
-            undefined,
-            z.unknown(),
-          ),
-        ),
-      ),
-      Effect.asVoid,
-    ),
+    Effect.gen(function* () {
+      const c = yield* client(output.region);
+      yield* optional(
+        c.fc("DeleteFunction", "DELETE", path + "/" + output.functionName, undefined, z.unknown()),
+      );
+      if (!output.ramBinding) return;
+      yield* revokeBound(c, output.ramBinding);
+      if (output.ramBinding.managedRole) yield* removeRole(c, output.ramBinding.roleName);
+    }),
 }));

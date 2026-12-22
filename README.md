@@ -41,6 +41,8 @@ export default Alchemy.Stack(
 );
 ```
 
+A deployed function gets access to a bucket through a [runtime binding](#runtime-bindings).
+
 See [examples/basic/alchemy.run.ts](./examples/basic/alchemy.run.ts) and [examples/fullstack/](./examples/fullstack/README.md) ([alchemy.run.ts](./examples/fullstack/alchemy.run.ts)) for complete runnable stack definitions (VPC, VSwitch, SecurityGroup, OSS, RDS Serverless PostgreSQL, Function Compute 3.0 Web + Timer triggers, AliDNS, and HTTPS CustomDomain).
 
 ## Subpath exports
@@ -50,10 +52,14 @@ Import from the root namespace or individual service modules:
 ```ts
 import * as Aliyun from "alchemy-aliyun";
 import * as OSS from "alchemy-aliyun/OSS";
+import * as RAM from "alchemy-aliyun/RAM";
 import * as VPC from "alchemy-aliyun/VPC";
 import * as RDS from "alchemy-aliyun/RDS";
 import * as FC from "alchemy-aliyun/FC";
 import * as DNS from "alchemy-aliyun/DNS";
+import * as Arn from "alchemy-aliyun/Arn";
+import * as AliyunBindings from "alchemy-aliyun/Bindings";
+import * as Alchemist from "alchemy-aliyun/Alchemist";
 import * as StateStore from "alchemy-aliyun/StateStore";
 import * as Protocol from "alchemy-aliyun/Protocol";
 ```
@@ -78,11 +84,84 @@ For programmatic credentials, pass `Aliyun.providers(credentials)` or provide `A
 | API | Capabilities |
 | --- | --- |
 | `OSS.Bucket` | Private ACL, public access block, AES256 encryption, Standard/LRS defaults, ZRS/IA/Archive storage classes, CORS, lifecycle expiration rules, tags, virtual-hosted internal/public/S3-compatible endpoints, opt-in `forceDestroy` |
+| `OSS.BucketObject`, `OSS.BucketPolicy` | One object from text or bytes, uploaded again only when its SHA-256 or settings change; the bucket's access policy, compared in canonical form so order does not count as a change |
+| `RAM.Role`, `RAM.Policy`, `RAM.RolePolicyAttachment` | Roles from a trust document or `trustService`, custom policies that prune their oldest unused version at RAM's limit of five, attachments of custom and system policies |
+| `RAM.User`, `RAM.AccessKey`, `RAM.UserPolicyAttachment` | Users and access keys for code outside Alibaba Cloud. The key secret is sealed in state |
 | `VPC.Vpc`, `VPC.VSwitch`, `VPC.SecurityGroup` | VPC networking and declarative ECS IPv4 ingress reconciliation (revokes undeclared IPv4 ingress rules before authorizing new rules; supports `adoptId`) |
 | `RDS.ServerlessPostgres` | PostgreSQL 17.0 Serverless (`serverless_basic` / `serverless_standard`), 0.5 to 2+ RCU elastic scaling, `autoPause`, `switchForce`, split disk expansion and serverless spec updates, VPC-only endpoint, TLS (`ssl: { enabled: true, caType: "aliyun" }`), deletion protection, automatic owner account, database, and `DBOwner` privilege reconciliation |
-| `FC.Function` | Node.js, custom runtime (`custom.debian12`), or container image; inline base64 ZIP, ZIP bytes, or OSS code object (`codeHash` drives local diffs; optional decimal `crc64Checksum` sent to FC); VPC attachment, RAM execution role, tags, and Redacted environment secrets |
+| `FC.Function` | Node.js, custom runtime (`custom.debian12`), or container image; inline base64 ZIP, ZIP bytes, or OSS code object (`codeHash` drives local diffs; optional decimal `crc64Checksum` sent to FC); VPC attachment, RAM execution role by ARN (`role`) or resource (`ramRole`), a role of its own when a binding needs one, tags, and Redacted environment secrets |
+| `FC.Alias`, `FC.AsyncInvokeConfig`, `FC.ConcurrencyConfig` | Aliases with weighted traffic, event age, retries and destinations of asynchronous invocations, reserved concurrency |
 | `FC.Trigger`, `FC.CustomDomain` | HTTP and timer triggers, custom domain routes, HTTPS certificates, TLS minimum version, and WAF configuration |
 | `DNS.Record`, `DNS.RecordSet`, `DNS.Adapter` | Global AliDNS (`alidns.aliyuncs.com`) record management, Alchemy `DNS.Adapter({ zone })` for aliases, alias sets, and DNS-01 TXT records, longest-suffix zone inference, and case/trailing-dot normalization |
+
+## Runtime bindings
+
+A binding gives a host the RAM permission for one operation on one resource, and gives its code a typed function for that operation. Yield it while you declare the host:
+
+```ts
+import * as Aliyun from "alchemy-aliyun";
+import { Effect } from "effect";
+
+const resources = Effect.gen(function* () {
+  const uploads = yield* Aliyun.OSS.Bucket("Uploads", {});
+  yield* Aliyun.FC.Function(
+    "Thumbnails",
+    Effect.gen(function* () {
+      yield* Aliyun.OSS.GetObject(uploads);
+      return {
+        runtime: "nodejs22" as const,
+        handler: "index.handler",
+        code: { ossBucketName: "my-code", ossObjectName: "thumbnails.zip" },
+        environmentVariables: { UPLOADS: uploads.bucketName },
+      };
+    }).pipe(Effect.provide(Aliyun.OSS.GetObjectHttp)),
+  );
+});
+```
+
+The function now runs as a RAM role that only Function Compute may assume. The role may call `oss:GetObject` on `acs:oss:*:*:<bucket>/*` and `oss:ListObjects` on `acs:oss:*:*:<bucket>`, and nothing else. Inside the function, name the bucket and use the same binding:
+
+```ts
+import * as AliyunBindings from "alchemy-aliyun/Bindings";
+import * as OSS from "alchemy-aliyun/OSS";
+import { Effect } from "effect";
+
+const read = Effect.fn(function* (key: string) {
+  const getObject = yield* OSS.GetObject({ bucketName: process.env.UPLOADS ?? "" });
+  const { body } = yield* getObject({ key });
+  return body.byteLength;
+});
+
+export const handler = (event: Buffer, context: AliyunBindings.FcInvocationContext) =>
+  read(event.toString()).pipe(
+    Effect.provide(OSS.GetObjectHttp),
+    Effect.provideService(AliyunBindings.FcInvocation, context),
+    Effect.runPromise,
+  );
+```
+
+| Binding | Grants |
+| --- | --- |
+| `OSS.GetObject`, `OSS.HeadObject` | `oss:GetObject` on the bucket's objects, `oss:ListObjects` on the bucket. Without the second, OSS answers 403 for a key that does not exist |
+| `OSS.PutObject` | `oss:PutObject` on the bucket's objects |
+| `OSS.DeleteObject`, `OSS.DeleteObjects` | `oss:DeleteObject` on the bucket's objects |
+| `OSS.ListObjectsV2` | `oss:ListObjects` on the bucket |
+| `OSS.CopyObject(source, destination)` | `oss:GetObject` on the source's objects, `oss:PutObject` on the destination's objects |
+| `OSS.PresignGetObject` | `oss:GetObject` on the bucket's objects |
+| `OSS.PresignPutObject` | `oss:PutObject` on the bucket's objects |
+| `FC.InvokeFunction` | `fc:InvokeFunction` on that function |
+
+`Aliyun.OSS.bindings` and `Aliyun.FC.bindings` provide every binding of a service at once.
+
+What a binding does depends on its host:
+
+- **`FC.Function` and `RAM.Role`:** the statements go into one custom policy on the role. `ramRole` or `role` on a function names an existing role to use. No access key is created.
+- **A host of another cloud**, such as a Cloudflare Worker: Alchemy creates a RAM role with the statements, and a RAM user that may only assume this role. The host gets the user's access key as `ALCHEMY_ALIYUN_*` variables and exchanges it for a session of one hour.
+- **No host:** nothing is created, and calls use `AliyunEnvironment` or the `ALIBABA_CLOUD_*` variables.
+
+A presigned URL ends with the credentials that signed it. In Function Compute these are temporary, so a long `expiresIn` does not outlive them.
+
+Use `AliyunBindings.withClient()` for an API without a binding, and `RAM.evaluateRamPolicy` to test policies of your own.
 
 ### Adoption and safety contracts
 
@@ -97,16 +176,40 @@ For programmatic credentials, pass `Aliyun.providers(credentials)` or provide `A
 
 Use a dedicated private bucket with **versioning never enabled**. Alibaba Cloud OSS disables `x-oss-forbid-overwrite` create-only writes on buckets that have or previously had versioning enabled. Before writing state, the store verifies create-only write and delete semantics, serializes mutations under `.alchemy-mutex/<sha256>` with ownership-verified release retries, and enforces ETag version checks. If a process crashes while holding a mutex, stop all deployers, inspect the state object, and remove only the abandoned mutex object before retrying.
 
+Manage the bucket with `Alchemist.stateLifecycle` instead of `autoBootstrap`:
+
+```ts
+import * as Aliyun from "alchemy-aliyun";
+import { Effect, Layer } from "effect";
+import { FetchHttpClient } from "effect/http";
+
+const { bootstrap, status, teardown } = Aliyun.Alchemist.stateLifecycle;
+
+export const report = Effect.gen(function* () {
+  yield* bootstrap(); // private, encrypted, no public access; keeps the settings of an existing bucket
+  return yield* status(); // reads only
+}).pipe(
+  Effect.provide(Aliyun.AliyunEnvironment.live.pipe(Layer.provide(FetchHttpClient.layer))),
+);
+
+/** Refuses a bucket with a write in progress or with objects that are not Alchemy state. */
+export const remove = teardown();
+```
+
 ## Minimal RAM permissions
 
 Grant the deployer RAM user only the services your stack uses:
 
 - **STS:** `sts:GetCallerIdentity`
-- **OSS (state and buckets):** `oss:PutBucket`, `oss:GetBucketInfo`, `oss:DeleteBucket`, `oss:PutBucketAcl`, `oss:PutBucketPublicAccessBlock`, `oss:GetBucketPublicAccessBlock`, `oss:PutBucketEncryption`, `oss:GetBucketEncryption`, `oss:PutBucketCors`, `oss:GetBucketCors`, `oss:DeleteBucketCors`, `oss:PutBucketLifecycle`, `oss:GetBucketLifecycle`, `oss:DeleteBucketLifecycle`, `oss:PutBucketTagging`, `oss:GetBucketTagging`, `oss:DeleteBucketTagging`, `oss:ListObjects`, `oss:GetObject`, `oss:PutObject`, `oss:DeleteObject`
+- **OSS (state and buckets):** `oss:PutBucket`, `oss:GetBucketInfo`, `oss:DeleteBucket`, `oss:PutBucketAcl`, `oss:PutBucketPublicAccessBlock`, `oss:GetBucketPublicAccessBlock`, `oss:PutBucketEncryption`, `oss:GetBucketEncryption`, `oss:PutBucketCors`, `oss:GetBucketCors`, `oss:DeleteBucketCors`, `oss:PutBucketLifecycle`, `oss:GetBucketLifecycle`, `oss:DeleteBucketLifecycle`, `oss:PutBucketTagging`, `oss:GetBucketTagging`, `oss:DeleteBucketTagging`, `oss:ListObjects`, `oss:GetObject`, `oss:PutObject`, `oss:DeleteObject`, and for `OSS.BucketPolicy` `oss:PutBucketPolicy`, `oss:GetBucketPolicy`, `oss:DeleteBucketPolicy`
+- **RAM (roles and bindings):** `ram:CreateRole`, `ram:GetRole`, `ram:UpdateRole`, `ram:DeleteRole`, `ram:CreatePolicy`, `ram:GetPolicy`, `ram:ListPolicyVersions`, `ram:CreatePolicyVersion`, `ram:DeletePolicyVersion`, `ram:UpdatePolicyDescription`, `ram:DeletePolicy`, `ram:AttachPolicyToRole`, `ram:DetachPolicyFromRole`, `ram:ListPoliciesForRole`
+- **RAM (users, and hosts of another cloud):** `ram:CreateUser`, `ram:GetUser`, `ram:UpdateUser`, `ram:DeleteUser`, `ram:CreateAccessKey`, `ram:ListAccessKeys`, `ram:UpdateAccessKey`, `ram:DeleteAccessKey`, `ram:AttachPolicyToUser`, `ram:DetachPolicyFromUser`, `ram:ListPoliciesForUser`
 - **VPC / ECS:** `vpc:CreateVpc`, `vpc:DescribeVpcs`, `vpc:ModifyVpcAttribute`, `vpc:DeleteVpc`, `vpc:CreateVSwitch`, `vpc:DescribeVSwitches`, `vpc:ModifyVSwitchAttribute`, `vpc:DeleteVSwitch`, `ecs:CreateSecurityGroup`, `ecs:DescribeSecurityGroups`, `ecs:DescribeSecurityGroupAttribute`, `ecs:ModifySecurityGroupAttribute`, `ecs:AuthorizeSecurityGroup`, `ecs:RevokeSecurityGroup`, `ecs:DeleteSecurityGroup`
 - **RDS:** `rds:CreateDBInstance`, `rds:DescribeDBInstanceAttribute`, `rds:ModifyDBInstanceSpec`, `rds:ModifyDBInstanceSSL`, `rds:DescribeDBInstanceSSL`, `rds:ModifyDBInstanceDeletionProtection`, `rds:ModifySecurityIps`, `rds:DescribeAccounts`, `rds:CreateAccount`, `rds:ResetAccountPassword`, `rds:GrantAccountPrivilege`, `rds:DescribeDatabases`, `rds:CreateDatabase`, `rds:DeleteDBInstance`
-- **FC 3.0:** `fc:CreateFunction`, `fc:GetFunction`, `fc:UpdateFunction`, `fc:DeleteFunction`, `fc:TagResources`, `fc:UntagResources`, `fc:CreateTrigger`, `fc:GetTrigger`, `fc:UpdateTrigger`, `fc:DeleteTrigger`, `fc:CreateCustomDomain`, `fc:GetCustomDomain`, `fc:UpdateCustomDomain`, `fc:DeleteCustomDomain`, plus `ram:PassRole` for the function execution role
+- **FC 3.0:** `fc:CreateFunction`, `fc:GetFunction`, `fc:UpdateFunction`, `fc:DeleteFunction`, `fc:TagResources`, `fc:UntagResources`, `fc:CreateTrigger`, `fc:GetTrigger`, `fc:UpdateTrigger`, `fc:DeleteTrigger`, `fc:CreateCustomDomain`, `fc:GetCustomDomain`, `fc:UpdateCustomDomain`, `fc:DeleteCustomDomain`, `fc:CreateAlias`, `fc:GetAlias`, `fc:UpdateAlias`, `fc:DeleteAlias`, `fc:PutAsyncInvokeConfig`, `fc:GetAsyncInvokeConfig`, `fc:DeleteAsyncInvokeConfig`, `fc:PutConcurrencyConfig`, `fc:GetConcurrencyConfig`, `fc:DeleteConcurrencyConfig`, plus `ram:PassRole` for the function execution role
 - **AliDNS:** `alidns:DescribeDomains`, `alidns:DescribeDomainRecords`, `alidns:DescribeDomainRecordInfo`, `alidns:AddDomainRecord`, `alidns:UpdateDomainRecord`, `alidns:DeleteDomainRecord`
+
+A deployer that may write RAM policies and attach them can give itself any permission. Limit the RAM statements to names with your stack's prefix, for example `acs:ram:*:<account>:role/<stack>-*`.
 
 ## Development
 

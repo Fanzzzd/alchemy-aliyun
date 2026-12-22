@@ -9,7 +9,24 @@ pnpm install --frozen-lockfile
 pnpm run verify
 ```
 
-`pnpm run verify` runs `oxlint`, `oxfmt --check`, `tsc` build and typecheck, the full Vitest suite (against the local mock Alibaba Cloud server), `publint --strict`, `@arethetypeswrong/cli`, documentation import checks, and an isolated tarball consumer smoke test.
+`pnpm run verify` runs `oxlint`, `oxfmt --check`, `tsc` build and typecheck, both audits below, the full Vitest suite in `TZ=UTC` and `TZ=Asia/Shanghai` (against the local mock Alibaba Cloud server), `publint --strict`, `@arethetypeswrong/cli`, documentation import checks, and an isolated tarball consumer smoke test. CI runs the same steps on Node.js 22 and 24.
+
+## Audits
+
+`pnpm run audit:services` reads every directory in `src/` and fails when:
+
+- a `Resource` has no provider with `read`, `reconcile` and `delete`, or is missing from `src/Providers.ts`, its service index, the root export or `package.json#exports`;
+- a `Binding.Service` has no `<Name>Http.ts` layer, is not registered, or has no `describe("<Name>")` block with tests;
+- a binding grants a wildcard action or every resource. For an API without a resource, put `// audit:service-scoped <reason>` on the line above the grant.
+
+`pnpm run audit:protocol` fails on a relative import without `.js`, a service host or API version that differs from the documented one, `any` in an exported signature, a subpath without built code and types, or a new runtime dependency.
+
+## Adding a binding
+
+1. Declare the contract in `src/<Service>/<Name>.ts` and the layer in `src/<Service>/<Name>Http.ts`. Bind the smallest grant on the resource itself, never on `*`.
+2. Export both from `src/<Service>/index.ts` and add the layer to `src/<Service>/bindings.ts`.
+3. Teach `test/mockAlibabaCloud.ts` the operation. It evaluates the RAM policies of the caller with `evaluateRamPolicy` and records every decision in `decisions`.
+4. Test what the bound function may do and what it may not do. See `permitted` in `test/oss.bindings.test.ts`.
 
 ## Protocol parity rules
 

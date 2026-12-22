@@ -4,11 +4,11 @@ import * as Http from "effect/http/HttpClient";
 import * as Request from "effect/http/HttpClientRequest";
 import { z } from "zod";
 import type { Credentials } from "../AuthProvider.js";
-import { apiError, AliyunTimeoutError, invalid, retryTransient } from "../Errors.js";
+import { AliyunTimeoutError, apiError, checked, invalid, retryTransient } from "../Errors.js";
 import { endpointHost } from "../Region.js";
 import { queryOf, type Params } from "./common.js";
 import { signAcs3Request } from "./acs3.js";
-import { signOss4Request } from "./oss4.js";
+import { presignOss4Url, signOss4Request, type PresignOss4Request } from "./oss4.js";
 import { decode, parseXml, listObjects, deleted, deleteObjects } from "./xml.js";
 
 const version = {
@@ -18,6 +18,7 @@ const version = {
   ecs: "2014-05-26",
   alidns: "2015-01-09",
   fc: "2023-03-30",
+  ram: "2015-05-01",
 };
 type Method = "GET" | "HEAD" | "POST" | "PUT" | "DELETE";
 type Service = keyof typeof version;
@@ -27,6 +28,9 @@ const errorSchema = z.object({
   RequestId: z.string().optional(),
   HostId: z.string().optional(),
 });
+const bodiless = (error: string | undefined) =>
+  // OSS answers a failed HEAD with the XML error, base64 encoded, in a header.
+  error ? Buffer.from(error, "base64").toString("utf8") : "";
 function failure(action: string, status: number, text: string, requestId?: string) {
   let d;
   try {
@@ -54,25 +58,39 @@ export function makeClient(http: Http.HttpClient, c: Credentials, region: string
     action: string,
     method: Method,
     sign: () => { url: string; headers: Record<string, string> },
-    body?: string,
+    body?: string | Uint8Array,
     retry = true,
     idempotent = method !== "POST",
+    seconds = 60,
   ) =>
     Effect.gen(function* () {
       const { url, headers } = sign();
       const req = Request.make(method)(url, { headers });
       const response = yield* http.execute(
-        body === undefined ? req : Request.bodyText(req, body, headers["content-type"]),
+        body === undefined
+          ? req
+          : typeof body === "string"
+            ? Request.bodyText(req, body, headers["content-type"])
+            : Request.bodyUint8Array(req, body, headers["content-type"]),
       );
-      const text = yield* response.text;
+      const bytes = new Uint8Array(yield* response.arrayBuffer);
+      const text = () => new TextDecoder().decode(bytes);
       if (response.status < 200 || response.status >= 300)
         return yield* failure(
           action,
           response.status,
-          text,
+          text() || bodiless(response.headers["x-oss-err"]),
           response.headers["x-acs-request-id"] ?? response.headers["x-oss-request-id"],
         );
-      return { text, etag: response.headers.etag };
+      return {
+        status: response.status,
+        headers: response.headers as Readonly<Record<string, string | undefined>>,
+        etag: response.headers.etag,
+        bytes,
+        get text() {
+          return text();
+        },
+      };
     }).pipe(
       Effect.catchTag("HttpClientError", () =>
         Effect.fail(
@@ -85,7 +103,7 @@ export function makeClient(http: Http.HttpClient, c: Credentials, region: string
         ),
       ),
       Effect.timeoutOrElse({
-        duration: "60 seconds",
+        duration: `${seconds} seconds`,
         orElse: () => Effect.fail(new AliyunTimeoutError({ message: action + " timed out" })),
       }),
       (effect) => (retry ? retryTransient(effect, idempotent) : effect),
@@ -103,10 +121,26 @@ export function makeClient(http: Http.HttpClient, c: Credentials, region: string
       json?: unknown;
     },
   ) {
-    const { host, method, path, query, form, json } = options;
-    const body = form ? queryOf(form) : JSON.stringify(json);
-    const headers =
-      body === undefined
+    return signed(service, action, options).pipe(Effect.flatMap((res) => decode(schema, res.text)));
+  }
+  function signed(
+    service: Service,
+    action: string,
+    options: {
+      host: string;
+      method: Method;
+      path?: string;
+      query?: Params;
+      form?: Params;
+      json?: unknown;
+      raw?: { body: Uint8Array; headers: Record<string, string>; seconds: number };
+    },
+  ) {
+    const { host, method, path, query, form, json, raw } = options;
+    const body = raw?.body ?? (form ? queryOf(form) : JSON.stringify(json));
+    const headers = raw
+      ? raw.headers
+      : body === undefined
         ? undefined
         : {
             "content-type": form ? "application/x-www-form-urlencoded" : "application/json",
@@ -115,7 +149,7 @@ export function makeClient(http: Http.HttpClient, c: Credentials, region: string
       action,
       method,
       () => {
-        const signed = signAcs3Request({
+        const request = signAcs3Request({
           ...c,
           host,
           method,
@@ -131,9 +165,9 @@ export function makeClient(http: Http.HttpClient, c: Credentials, region: string
         return {
           url:
             (c.endpointOverride?.replace(/\/$/, "") ?? "https://" + host) +
-            signed.path +
-            (signed.query ? "?" + signed.query : ""),
-          headers: signed.headers,
+            request.path +
+            (request.query ? "?" + request.query : ""),
+          headers: request.headers,
         };
       },
       body,
@@ -143,7 +177,8 @@ export function makeClient(http: Http.HttpClient, c: Credentials, region: string
       method !== "POST" ||
         (form !== undefined && /^(Describe|Get|List)/.test(action)) ||
         Boolean(form?.ClientToken || query?.ClientToken),
-    ).pipe(Effect.flatMap((res) => decode(schema, res.text)));
+      raw?.seconds,
+    );
   }
   function rpc<T = unknown>(
     service: Exclude<Service, "fc">,
@@ -185,26 +220,43 @@ export function makeClient(http: Http.HttpClient, c: Credentials, region: string
         ),
       );
     }
+    /** Call an FC operation whose request and response bodies are raw bytes. */
+    const fcRaw = (
+      action: string,
+      path: string,
+      raw: { body: Uint8Array; headers: Record<string, string>; seconds: number },
+    ) =>
+      accountId.pipe(
+        Effect.flatMap((id) =>
+          signed("fc", action, {
+            method: "POST",
+            path: "/" + version.fc + path,
+            host: endpointHost.fc(id, region),
+            raw,
+          }),
+        ),
+      );
+    const target = (bucket: string, key?: string) =>
+      /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket) &&
+      !key?.split("/").some((k) => k === "." || k === "..");
     const oss = Effect.fn(function* (
       bucket: string,
       method: Method,
       query: Params = {},
       options: {
         key?: string;
-        body?: string;
+        body?: string | Uint8Array;
+        contentType?: string;
         headers?: Record<string, string>;
         retry?: boolean;
       } = {},
     ) {
       const { key, body } = options;
-      if (
-        !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket) ||
-        key?.split("/").some((k) => k === "." || k === "..")
-      )
-        return yield* invalid("Invalid OSS bucket or key");
+      if (!target(bucket, key)) return yield* invalid("Invalid OSS bucket or key");
       const headers = { ...options.headers };
       if (body !== undefined) {
-        headers["content-type"] = key ? "application/octet-stream" : "application/xml";
+        headers["content-type"] =
+          options.contentType ?? (key ? "application/octet-stream" : "application/xml");
         headers["content-md5"] = createHash("md5").update(body).digest("base64");
       }
       return yield* send(
@@ -225,6 +277,14 @@ export function makeClient(http: Http.HttpClient, c: Credentials, region: string
         body,
         options.retry,
       );
+    });
+    /** Sign a URL for one object. It sends no request. */
+    const presign = Effect.fn(function* (
+      request: Omit<PresignOss4Request, keyof Credentials | "region">,
+    ) {
+      if (!request.key || !target(request.bucket, request.key))
+        return yield* invalid("Invalid OSS bucket or key");
+      return yield* checked(() => presignOss4Url({ ...c, ...request, region }));
     });
     const list = Effect.fn(function* (bucket: string, prefix: string) {
       const keys: string[] = [];
@@ -257,7 +317,7 @@ export function makeClient(http: Http.HttpClient, c: Credentials, region: string
         if (batch.some((k) => !removed.has(k))) return yield* invalid("Incomplete OSS deletion");
       }
     });
-    return { region, accountId, rpc, fc, oss, list, remove };
+    return { region, accountId, rpc, fc, fcRaw, oss, presign, list, remove };
   });
 }
 export type Client = Effect.Success<ReturnType<typeof makeClient>>;

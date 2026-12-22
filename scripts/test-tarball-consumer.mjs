@@ -112,6 +112,10 @@ import * as OSS from "alchemy-aliyun/OSS";
 import * as RDS from "alchemy-aliyun/RDS";
 import * as StateStore from "alchemy-aliyun/StateStore";
 import * as Protocol from "alchemy-aliyun/Protocol";
+import * as Alchemist from "alchemy-aliyun/Alchemist";
+import * as Arn from "alchemy-aliyun/Arn";
+import * as Bindings from "alchemy-aliyun/Bindings";
+import * as RAM from "alchemy-aliyun/RAM";
 import manifest from "alchemy-aliyun/package.json" with { type: "json" };
 import { Effect } from "effect";
 
@@ -123,9 +127,32 @@ export const stack = Alchemy.Stack(
   },
   Effect.gen(function* () {
     const bucket = yield* OSS.Bucket("Bucket", { region: "cn-hongkong" });
-    return { bucket: bucket.bucketName };
+    const role = yield* RAM.Role("Role", { trustService: "fc.aliyuncs.com" });
+    const app = yield* FC.Function(
+      "App",
+      Effect.gen(function* () {
+        yield* OSS.GetObject(bucket);
+        return {
+          runtime: "nodejs22" as const,
+          handler: "index.handler",
+          code: { zipFile: "" },
+          ramRole: role,
+        };
+      }).pipe(Effect.provide(OSS.GetObjectHttp)),
+    );
+    return { bucket: bucket.bucketName, app: app.arn };
   }),
 );
+
+// Code inside the function: the layers and the environment are all it needs.
+export const handler = Effect.gen(function* () {
+  const get = yield* OSS.GetObject({ bucketName: "smoke" });
+  const { body } = yield* get({ key: "a" }).pipe(
+    Effect.catchTag("AliyunNotFoundError", () => Effect.succeed({ body: new Uint8Array() })),
+  );
+  return body.byteLength;
+}).pipe(Effect.provide(OSS.GetObjectHttp));
+export const status: Effect.Effect<number, Aliyun.AliyunError> = handler;
 
 if (manifest.name !== "alchemy-aliyun") throw new Error("Unexpected name");
 if (FC.Function !== Aliyun.FC.Function) throw new Error("FC mismatch");
@@ -134,6 +161,12 @@ if (VPC.Vpc !== Aliyun.VPC.Vpc) throw new Error("VPC mismatch");
 if (OSS.Bucket !== Aliyun.OSS.Bucket) throw new Error("OSS mismatch");
 if (RDS.ServerlessPostgres !== Aliyun.RDS.ServerlessPostgres) {
   throw new Error("RDS mismatch");
+}
+if (RAM.Role !== Aliyun.RAM.Role) throw new Error("RAM mismatch");
+if (Arn.ossArn !== Aliyun.Arn.ossArn) throw new Error("Arn mismatch");
+if (Bindings.Bind !== Aliyun.AliyunBindings.Bind) throw new Error("Bindings mismatch");
+if (Alchemist.stateLifecycle !== Aliyun.Alchemist.stateLifecycle) {
+  throw new Error("Alchemist mismatch");
 }
 if (Protocol.signAcs3Request !== Aliyun.signAcs3Request) {
   throw new Error("ACS3 signer mismatch");
@@ -173,6 +206,10 @@ import * as OSS from "alchemy-aliyun/OSS";
 import * as RDS from "alchemy-aliyun/RDS";
 import * as StateStore from "alchemy-aliyun/StateStore";
 import * as Protocol from "alchemy-aliyun/Protocol";
+import * as Alchemist from "alchemy-aliyun/Alchemist";
+import * as Arn from "alchemy-aliyun/Arn";
+import * as Bindings from "alchemy-aliyun/Bindings";
+import * as RAM from "alchemy-aliyun/RAM";
 import manifest from "alchemy-aliyun/package.json" with { type: "json" };
 
 const assertions = [
@@ -181,6 +218,12 @@ const assertions = [
   DNS.Record === Aliyun.DNS.Record,
   VPC.Vpc === Aliyun.VPC.Vpc,
   OSS.Bucket === Aliyun.OSS.Bucket,
+  OSS.GetObject === Aliyun.OSS.GetObject,
+  OSS.bindings === Aliyun.OSS.bindings,
+  RAM.Role === Aliyun.RAM.Role,
+  Arn.ossArn === Aliyun.Arn.ossArn,
+  Bindings.Bind === Aliyun.AliyunBindings.Bind,
+  Alchemist.stateLifecycle === Aliyun.Alchemist.stateLifecycle,
   RDS.ServerlessPostgres === Aliyun.RDS.ServerlessPostgres,
   StateStore.state === Aliyun.state,
   Protocol.signAcs3Request === Aliyun.signAcs3Request,

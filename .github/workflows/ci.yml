@@ -11,6 +11,10 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -20,7 +24,7 @@ jobs:
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
@@ -37,8 +41,14 @@ jobs:
       - name: Build and check types
         run: pnpm check-types
 
-      - name: Run unit and mock-cloud tests
-        run: pnpm test
+      - name: Audit resources, bindings and least-privilege grants
+        run: pnpm audit:services
+
+      - name: Audit hosts, imports, exported types and subpaths
+        run: pnpm audit:protocol
+
+      - name: Run unit and mock-cloud tests in UTC and in Asia/Shanghai
+        run: pnpm test:timezones
 
       - name: Validate published package (publint + are-the-types-wrong)
         run: pnpm lint:package

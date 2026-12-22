@@ -1,4 +1,4 @@
-import { Data, Effect, Schedule } from "effect";
+import { type Cause, Data, Effect, Schedule } from "effect";
 type Failure = { message: string };
 type Details = Failure & {
   status: number;
@@ -7,14 +7,38 @@ type Details = Failure & {
   action: string;
   hostId?: string;
 };
-export class AliyunApiError extends Data.TaggedError("AliyunApiError")<Details> {}
-export class AliyunNotFoundError extends Data.TaggedError("AliyunNotFoundError")<Details> {}
-export class AliyunThrottledError extends Data.TaggedError("AliyunThrottledError")<Details> {}
-export class AliyunConflictError extends Data.TaggedError("AliyunConflictError")<Details> {}
-export class AliyunCredentialsError extends Data.TaggedError("AliyunCredentialsError")<Failure> {}
-export class AliyunValidationError extends Data.TaggedError("AliyunValidationError")<Failure> {}
-export class AliyunTimeoutError extends Data.TaggedError("AliyunTimeoutError")<Failure> {}
+/** The constructor of an error with this tag and these fields. */
+type Tagged<Tag extends string, Fields> = new (
+  fields: Fields,
+) => Cause.YieldableError & { readonly _tag: Tag } & Readonly<Fields>;
+const detailed = <Tag extends string>(tag: Tag): Tagged<Tag, Details> =>
+  Data.TaggedError(tag)<Details>;
+const plain = <Tag extends string>(tag: Tag): Tagged<Tag, Failure> =>
+  Data.TaggedError(tag)<Failure>;
+export class AliyunApiError extends detailed("AliyunApiError") {}
+export class AliyunNotFoundError extends detailed("AliyunNotFoundError") {}
+export class AliyunThrottledError extends detailed("AliyunThrottledError") {}
+export class AliyunConflictError extends detailed("AliyunConflictError") {}
+export class AliyunCredentialsError extends plain("AliyunCredentialsError") {}
+export class AliyunValidationError extends plain("AliyunValidationError") {}
+export class AliyunTimeoutError extends plain("AliyunTimeoutError") {}
+/** Any failure of a call to Alibaba Cloud. Tell them apart by `_tag`. */
+export type AliyunError =
+  | AliyunApiError
+  | AliyunNotFoundError
+  | AliyunThrottledError
+  | AliyunConflictError
+  | AliyunCredentialsError
+  | AliyunValidationError
+  | AliyunTimeoutError;
 export const invalid = (message: string) => new AliyunValidationError({ message });
+/** Run a check that throws `AliyunValidationError` and fail with that error. */
+export const checked = <A>(check: () => A) =>
+  Effect.try({
+    try: check,
+    catch: (e) =>
+      e instanceof AliyunValidationError ? e : invalid(e instanceof Error ? e.message : String(e)),
+  });
 const transient = ({ status, code }: Details, idempotent = false) => {
   if (status === 0) return idempotent && code === "TransportError";
   if ([401, 403, 404, 409, 412].includes(status)) return false;
@@ -26,9 +50,14 @@ const transient = ({ status, code }: Details, idempotent = false) => {
   );
 };
 export function apiError(d: Details) {
-  if (d.status === 404 || d.code === "DomainRecordNotBelongToUser" || /\.NotFound$/i.test(d.code))
+  if (
+    d.status === 404 ||
+    d.code === "DomainRecordNotBelongToUser" ||
+    /\.NotFound$|^EntityNotExist\b/i.test(d.code)
+  )
     return new AliyunNotFoundError(d);
-  if ([409, 412].includes(d.status)) return new AliyunConflictError(d);
+  if ([409, 412].includes(d.status) || /^EntityAlreadyExists\b/.test(d.code))
+    return new AliyunConflictError(d);
   if (d.status === 429 || d.code.startsWith("Throttling")) return new AliyunThrottledError(d);
   return new AliyunApiError(d);
 }

@@ -1,7 +1,9 @@
 // Verifies that every import from `alchemy-aliyun` (or a subpath) shown in
 // README.md, CONTRIBUTING.md, and examples/ resolves against the built package
-// exports and emitted declarations in dist/.
-import { readdirSync, readFileSync, statSync } from "node:fs";
+// exports and emitted declarations in dist/, and type-checks the `ts` blocks of
+// the Markdown files as separate modules.
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -132,6 +134,28 @@ if (problems.length > 0) {
   process.exit(1);
 }
 
+// Inside the repository, so that `alchemy-aliyun` resolves to this package.
+const scratch = mkdtempSync(join(repoRoot, ".docs-check-"));
+let checkedBlocks = 0;
+try {
+  for (const file of docFiles.filter((path) => path.endsWith(".md")))
+    for (const [, block] of readFileSync(file, "utf8").matchAll(/^```ts\n([\s\S]*?)^```/gm))
+      writeFileSync(join(scratch, `block-${++checkedBlocks}.ts`), block);
+  writeFileSync(
+    join(scratch, "tsconfig.json"),
+    JSON.stringify({ extends: "../tsconfig.json", include: ["*.ts"] }),
+  );
+  const tsc = resolve(repoRoot, "node_modules", ".bin", "tsc");
+  const { status, stdout, stderr } = spawnSync(tsc, ["-p", scratch], { encoding: "utf8" });
+  if (status !== 0) {
+    console.error(`check-docs-imports: a documented example does not compile:\n${stdout}${stderr}`);
+    process.exitCode = 1;
+  }
+} finally {
+  rmSync(scratch, { recursive: true, force: true });
+}
+if (process.exitCode) process.exit();
+
 console.log(
-  `check-docs-imports: verified ${checkedImports} import(s) across ${docFiles.length} file(s) against ${exportEntries.size} built entries.`,
+  `check-docs-imports: compiled ${checkedBlocks} example(s) and verified ${checkedImports} import(s) across ${docFiles.length} file(s) against ${exportEntries.size} built entries.`,
 );

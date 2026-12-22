@@ -24,6 +24,13 @@ export interface StateOptions {
   encryption?: StateEncryptionService | Redacted.Redacted<string>;
   credentials?: Credentials;
 }
+/** Keys of the objects that serialize writes to one state key. */
+export const MUTEX_PREFIX = ".alchemy-mutex/";
+/** The bucket that holds state: the one named, or one per account and region. */
+export const stateBucketName = (c: Client, options: Pick<StateOptions, "bucketName">) =>
+  options.bucketName
+    ? Effect.succeed(options.bucketName)
+    : Effect.map(c.accountId, (id) => `alchemy-state-${id}-${c.region}`);
 const wrap = <A, E extends { message: string }>(op: Effect.Effect<A, E>) =>
   op.pipe(
     Effect.mapError((e) =>
@@ -47,7 +54,7 @@ export function bucketObjects(c: Client, bucket: string): BucketObjects {
     );
   // OSS documents create-only PUT, but no portable If-Match on PUT or DELETE.
   // Serialize mutations of one key. Never break another writer's mutex.
-  const guardPrefix = ".alchemy-mutex/";
+  const guardPrefix = MUTEX_PREFIX;
   const guarded = <T>(key: string, mutate: Effect.Effect<T, StateStoreError>) =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
@@ -178,7 +185,7 @@ export const makeOssState = (options: StateOptions = {}) =>
     const encryption = yield* StateEncryption;
     const objects = Effect.gen(function* () {
       const c = yield* client(options.region);
-      const b = options.bucketName ?? `alchemy-state-${yield* c.accountId}-${c.region}`;
+      const b = yield* stateBucketName(c, options);
       if (options.autoBootstrap && !(yield* optional(c.oss(b, "GET", { bucketInfo: "" }))))
         yield* configureBucket(c, b, {}, true);
       const store = bucketObjects(c, b);
