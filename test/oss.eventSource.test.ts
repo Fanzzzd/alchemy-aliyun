@@ -341,6 +341,9 @@ describe("BucketEventSource", () => {
     inCloud(async (w) => {
       const source = { triggerName: "uploads" };
       await w.deploy(wired(source));
+      const before = own(w);
+      expect(before.roles).toHaveLength(1);
+      expect(before.policies).toHaveLength(1);
       swap(w, change);
       const theirs = structuredClone(triggers(w));
       expect(theirs["one/uploads"].invocationRole).toContain("role/world-uploads-");
@@ -350,8 +353,15 @@ describe("BucketEventSource", () => {
       );
       await w.deploy(wired(undefined));
       expect(triggers(w)).toEqual(theirs);
-      expect([w.count("UpdateTrigger"), w.count("DeleteTrigger")]).toEqual([0, 0]);
-      expect(own(w)).toEqual(nothing);
+      expect([
+        w.count("UpdateTrigger"),
+        w.count("DeleteTrigger"),
+        w.count("DetachPolicyFromRole"),
+        w.count("DeleteRole"),
+        w.count("DeletePolicy"),
+      ]).toEqual([0, 0, 0, 0, 0]);
+      // The replacement trigger still references the managed role, so its role and policy stay usable.
+      expect(own(w)).toEqual(before);
     })(),
   );
   it.each([
@@ -364,13 +374,23 @@ describe("BucketEventSource", () => {
         const source = { triggerName: "uploads" };
         w.cloud.faults.set("CreateTrigger", [{ ...broken, applied: true }]);
         expect(await failure(w, wired(source))).toContain("InternalServerError");
+        const before = own(w);
+        expect(before.roles).toHaveLength(1);
+        expect(before.policies).toHaveLength(1);
         swap(w, change);
         const theirs = structuredClone(triggers(w));
         for (const attempt of [failure, adopting])
           expect(await attempt(w, wired(source))).toContain("already has another trigger");
         await w.deploy(wired(undefined));
         expect(triggers(w)).toEqual(theirs);
-        expect([w.count("UpdateTrigger"), w.count("DeleteTrigger")]).toEqual([0, 0]);
+        expect([
+          w.count("UpdateTrigger"),
+          w.count("DeleteTrigger"),
+          w.count("DetachPolicyFromRole"),
+          w.count("DeleteRole"),
+          w.count("DeletePolicy"),
+        ]).toEqual([0, 0, 0, 0, 0]);
+        expect(own(w)).toEqual(before);
       })(),
   );
   it(

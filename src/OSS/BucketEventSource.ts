@@ -321,7 +321,12 @@ export const bucketEventSourceProvider = provider(BucketEventSource, (client) =>
       Effect.gen(function* () {
         const c = yield* client(output.region);
         const { functionName, triggerName, permissions } = output;
-        if (yield* recorded(c, output))
+        const live = yield* get(c, functionName, triggerName);
+        const sourceArn = yield* sourceArnOf(c, output.bucketName);
+        const own =
+          live !== undefined &&
+          isOwn(live, { sourceArn, triggerId: output.triggerId, roleArn: permissions.roleArn });
+        if (own)
           yield* optional(
             c.fc(
               "DeleteTrigger",
@@ -332,6 +337,19 @@ export const bucketEventSourceProvider = provider(BucketEventSource, (client) =>
             ),
           );
         const names = yield* permissionNames(id, instanceId);
+        // Another trigger took this name and still runs with this role. Keep the role and its
+        // policy so that trigger can keep calling the function.
+        if (live && !own && isSame(live.invocationRole, permissions.roleArn)) {
+          yield* Effect.logWarning(
+            `Kept RAM role ${permissions.roleName}, because another trigger (${triggerName}) still uses it`,
+          );
+          yield* removePermissions(c, names, {
+            old: permissions,
+            keep: permissions,
+            roles: [names.managedRole],
+          });
+          return;
+        }
         yield* removeAllPermissions(c, names, { old: permissions, roles: [names.managedRole] });
       }),
   };
