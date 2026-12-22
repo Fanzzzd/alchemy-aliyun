@@ -3,8 +3,9 @@ import * as Alchemy from "alchemy";
 import * as Alchemist from "alchemy/Alchemist";
 import * as Output from "alchemy/Output";
 import * as DNS from "alchemy/DNS/Adapter";
-import { Effect, Layer, Redacted } from "effect";
-import { FetchHttpClient } from "effect/http";
+import { Effect, Fiber, Layer, Redacted } from "effect";
+import { FetchHttpClient, HttpClient } from "effect/http";
+import { TestClock } from "effect/testing";
 import { z } from "zod";
 import * as Aliyun from "../src/index.ts";
 import { replacement } from "../src/Lifecycle.ts";
@@ -561,6 +562,28 @@ it("says when nobody knows whether a request took effect", () =>
         Effect.provide(FetchHttpClient.layer),
       ),
     );
+  }));
+it("says the same of a request that it stopped waiting for", () =>
+  withCloud(async (cloud) => {
+    const silent = HttpClient.make(() => Effect.never);
+    const error = await Effect.runPromise(
+      Effect.gen(function* () {
+        const c = yield* (yield* Aliyun.AliyunEnvironment)();
+        const update = c.fc("UpdateFunction", "PUT", "/functions/app", {}, z.unknown());
+        const fiber = yield* Effect.forkChild(Effect.flip(update));
+        yield* TestClock.adjust("61 seconds");
+        return yield* Fiber.join(fiber);
+      }).pipe(
+        Effect.provide(
+          Aliyun.AliyunEnvironment.layer({ ...cloud.credentials, accountId: "123456" }),
+        ),
+        Effect.provide(Layer.succeed(HttpClient.HttpClient, silent)),
+        Effect.provide(TestClock.layer()),
+      ),
+    );
+    expect(error).toBeInstanceOf(Aliyun.AliyunTimeoutError);
+    expect(error).toMatchObject({ message: "UpdateFunction timed out", uncertain: true });
+    expect(new Aliyun.AliyunTimeoutError({ message: "late" }).uncertain).toBe(true);
   }));
 it("rejects misrouted requests, incorrect FC formats and missing DNS prerequisites", () =>
   withCloud(async (cloud) => {

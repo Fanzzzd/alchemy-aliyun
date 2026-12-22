@@ -478,6 +478,98 @@ describe("a function that gets its first binding on a role it already has", () =
   );
 });
 
+describe("a function that is destroyed while state knows no permissions", () => {
+  const gone = { roles: {}, policies: {} };
+  /** A running function without bindings, whose first binding ended without a clear answer. */
+  const unclear = async (w: World, change: Partial<ReturnType<typeof appWith>["current"]> = {}) => {
+    const app = appWith();
+    Object.assign(app.current, { bound: [], ...change });
+    await w.deploy(app.stack);
+    app.current.bound = ["read"];
+    w.cloud.faults.set("UpdateFunction", [{ ...broken, applied: true }, conflict]);
+    await expect(w.deploy(app.stack)).rejects.toThrow(/409/);
+    expect(w.cloud.ram.policies.size).toBe(1);
+    expect(actionsOf(w)).toEqual(["oss:GetObject"]);
+    return app;
+  };
+  it.each<[string, Parameters<typeof unclear>[1], number]>([
+    ["the role that Alchemy created", {}, 3],
+    ["a role of the stack", { role: "blue" }, 2],
+    ["a role named by its ARN", { role: "blue", byArn: true }, 2],
+  ])("takes the staged policy off %s", (_, change, roles) =>
+    inCloud(async (w) => {
+      const { stack } = await unclear(w, change);
+      expect(w.cloud.ram.roles.size).toBe(roles);
+      await w.destroy(stack);
+      expect(w.cloud.fc.size).toBe(0);
+      expect(permissions(w)).toEqual(gone);
+    })(),
+  );
+  it(
+    "looks at the role the function has, when the props name another one",
+    inCloud(async (w) => {
+      const { current, stack } = await unclear(w, { role: "blue" });
+      Object.assign(current, { role: "green", bound: [] });
+      w.cloud.faults.set("UpdateFunction", [refused]);
+      await expect(w.deploy(stack)).rejects.toThrow(/InvalidArgument/);
+      expect(roleOf(w)).toBe("acs:ram::123456:role/blue");
+      expect(permissions(w).roles.blue).toHaveLength(1);
+      await w.destroy(stack);
+      expect(permissions(w)).toEqual(gone);
+    }),
+  );
+  it(
+    "leaves every other policy on the role alone",
+    inCloud(async (w) => {
+      await unclear(w, { role: "blue" });
+      const others = ["Custom:shared", "System:AliyunLogFullAccess"];
+      for (const policy of others) w.cloud.ram.roles.get("blue")?.attached.add(policy);
+      // The same stack without the function.
+      await w.deploy(RAM.Role("Blue", { roleName: "blue", trustService: "fc.aliyuncs.com" }));
+      expect(w.cloud.fc.size).toBe(0);
+      expect(permissions(w)).toEqual({ roles: { blue: others }, policies: {} });
+    }),
+  );
+  it(
+    "needs no access to RAM when there is nothing",
+    inCloud(async (w) => {
+      const { current, stack } = appWith();
+      Object.assign(current, { bound: [], role: "blue" });
+      await w.deploy(stack);
+      const denied = { status: 403, code: "NoPermission" };
+      w.cloud.faults.set("ListPoliciesForRole", [denied, denied]);
+      await w.destroy(stack);
+      expect(w.cloud.faults.get("ListPoliciesForRole")).toEqual([]);
+      expect(w.cloud.fc.size).toBe(0);
+      expect(permissions(w)).toEqual(gone);
+    }),
+  );
+  it.each<[string, "ListPoliciesForRole" | "DetachPolicyFromRole", boolean]>([
+    ["RAM does not answer", "ListPoliciesForRole", false],
+    ["it may not take away what it found", "DetachPolicyFromRole", true],
+  ])("fails when %s, and finishes the next time", (_, action, refuse) =>
+    inCloud(async (w) => {
+      const { stack } = await unclear(w);
+      w.cloud.faults.set(action, refuse ? [{ status: 403, code: "NoPermission" }] : [...lost]);
+      await expect(w.destroy(stack)).rejects.toThrow(action);
+      expect(w.cloud.ram.policies.size).toBe(1);
+      await w.destroy(stack);
+      expect(permissions(w)).toEqual(gone);
+    })(),
+  );
+  it(
+    "fails when it may not look at a role that state knows",
+    inCloud(async (w) => {
+      const { stack } = appWith();
+      await w.deploy(stack);
+      w.cloud.faults.set("ListPoliciesForRole", [{ status: 403, code: "NoPermission" }]);
+      await expect(w.destroy(stack)).rejects.toThrow(/ListPoliciesForRole/);
+      await w.destroy(stack);
+      expect(permissions(w)).toEqual(gone);
+    }),
+  );
+});
+
 describe("an update that is refused after an attempt without a clear answer", () => {
   /** Deploy an app, change it, and let the update fail like this. */
   const failUpdate = async (

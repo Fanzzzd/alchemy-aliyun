@@ -1,6 +1,8 @@
 // Runs the built package against a fake `fetch` and keeps every request it
 // sends. The package signs and routes them as it does in production: there is no
 // endpoint override, and nothing between the client and the wire is replaced.
+import { Stack } from "alchemy/Stack";
+import { Stage } from "alchemy/Stage";
 import { Context, Effect, Layer, Redacted } from "effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { z } from "zod";
@@ -42,8 +44,12 @@ function fakeCloud(region) {
   const missing = (method, Code) =>
     answer(method === "HEAD" ? null : JSON.stringify({ Code, Message: "missing" }), 404);
 
-  const rpc = (action) =>
-    answer(JSON.stringify(action === "GetCallerIdentity" ? { AccountId: ACCOUNT } : {}));
+  const rpc = (action, body) => {
+    // There are no roles here.
+    if (action === "ListPoliciesForRole" && textOf(body).includes("RoleName="))
+      return missing("POST", "EntityNotExist.Role");
+    return answer(JSON.stringify(action === "GetCallerIdentity" ? { AccountId: ACCOUNT } : {}));
+  };
   const fc = ({ method, path, body }) => {
     const sent = body.length && !path.endsWith("/invocations") ? JSON.parse(textOf(body)) : {};
     if (method === "POST" && !/\/(?:tags-v2|invocations)$/.test(path)) {
@@ -94,7 +100,7 @@ function fakeCloud(region) {
   return (request) => {
     const action = request.headers["x-acs-action"];
     if (!action) return oss(request);
-    return request.host.includes(".fc.") ? fc(request) : rpc(action);
+    return request.host.includes(".fc.") ? fc(request) : rpc(action, request.body);
   };
 }
 
@@ -153,6 +159,9 @@ export async function captureRequests(root, calls) {
         from = name;
         return effect.pipe(
           Effect.provide(context),
+          // Providers derive names in RAM from these.
+          Effect.provideService(Stack, { name: "audit" }),
+          Effect.provideService(Stage, "audit"),
           Effect.catchCause((cause) =>
             Effect.sync(() => void problems.push(`${name} could not be run: ${cause}`)),
           ),

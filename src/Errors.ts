@@ -33,7 +33,10 @@ export class AliyunThrottledError extends detailed("AliyunThrottledError") {}
 export class AliyunConflictError extends detailed("AliyunConflictError") {}
 export class AliyunCredentialsError extends plain("AliyunCredentialsError") {}
 export class AliyunValidationError extends plain("AliyunValidationError") {}
-export class AliyunTimeoutError extends plain("AliyunTimeoutError") {}
+export class AliyunTimeoutError extends plain("AliyunTimeoutError") {
+  /** Nobody knows what became of a request that was not waited for. */
+  readonly uncertain = true;
+}
 /** Any failure of a call to Alibaba Cloud. Tell them apart by `_tag`. */
 export type AliyunError =
   | AliyunApiError

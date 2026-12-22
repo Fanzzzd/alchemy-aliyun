@@ -133,12 +133,8 @@ const get = Effect.fn(function* (c: Client, name: string) {
 /** Whether Function Compute is still applying a create or an update. */
 const isUpdating = (fn: { state?: string | null; lastUpdateStatus?: string | null }) =>
   fn.state === "Pending" || fn.lastUpdateStatus === "InProgress";
-/**
- * Whether Function Compute says that the function runs with `role` and is done
- * with every change. A function that is gone, a value that is missing and a state
- * nobody knows all mean no.
- */
-const settledOn = (c: Client, name: string, role: string) =>
+/** The role a function has now, and whether it is done with every change. */
+const liveRole = (c: Client, name: string) =>
   optional(
     c.fc(
       "GetFunction",
@@ -151,7 +147,14 @@ const settledOn = (c: Client, name: string, role: string) =>
         lastUpdateStatus: z.string().nullish(),
       }),
     ),
-  ).pipe(
+  );
+/**
+ * Whether Function Compute says that the function runs with `role` and is done
+ * with every change. A function that is gone, a value that is missing and a state
+ * nobody knows all mean no.
+ */
+const settledOn = (c: Client, name: string, role: string) =>
+  liveRole(c, name).pipe(
     Effect.map(
       (row) =>
         row?.role?.toLowerCase() === role.toLowerCase() &&
@@ -170,7 +173,7 @@ const rolePending = (staged: boolean) => (e: unknown) =>
   (e.reason === "RoleNotAssumable" ||
     (staged && e.code === "AccessDenied" && e.reason === undefined));
 /** The role that takes the permissions of bindings, when the props name one. */
-const declaredRole = (p: FunctionProps) =>
+const declaredRole = (p: Pick<FunctionProps, "role" | "ramRole">) =>
   checked(() => {
     if (p.ramRole || !p.role) return p.ramRole;
     const { service, resource } = parseAcsArn(p.role);
@@ -343,17 +346,22 @@ export const functionProvider = provider(Function, (client) => ({
   delete: ({ id, instanceId, olds, output }) =>
     Effect.gen(function* () {
       const c = yield* client(output.region);
+      const live = yield* liveRole(c, output.functionName);
       yield* optional(
         c.fc("DeleteFunction", "DELETE", path + "/" + output.functionName, undefined, z.unknown()),
       );
-      if (!output.ramBinding) return;
+      // A deployment without a clear end may have left permissions that state does not
+      // know: on the role Alchemy names, the one in the props, or the one in use.
       const names = yield* permissionNames(id, instanceId);
-      // The last deployment may have failed on its way to one of these roles.
-      const declared = yield* Effect.option(declaredRole(olds));
-      const roles = [names.managedRole, Option.getOrUndefined(declared)?.roleName];
+      const roles = yield* Effect.forEach([olds, { role: live?.role ?? undefined }], (p) =>
+        Effect.option(declaredRole(p)),
+      );
       yield* removePermissions(c, names, {
         old: output.ramBinding,
-        roles: roles.filter((role) => role !== undefined),
+        roles: [
+          names.managedRole,
+          ...roles.flatMap((role) => Option.getOrUndefined(role)?.roleName ?? []),
+        ],
       });
     }),
 }));

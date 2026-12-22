@@ -1,5 +1,5 @@
 import { type Cause, Effect, Exit } from "effect";
-import { checked, isRejection, type AliyunError } from "../Errors.js";
+import { AliyunApiError, checked, isRejection, type AliyunError } from "../Errors.js";
 import { physical } from "../Lifecycle.js";
 import type { Client } from "../Protocol/client.js";
 import { sha256 } from "../Protocol/common.js";
@@ -83,6 +83,9 @@ const rejected = (cause: Cause.Cause<unknown>) =>
  * that a deployment without a clear end left on the same role, on the role in
  * `keep`, or on one of `roles`. The policy and the role in `keep` stay. Any other
  * role goes when Alchemy created it for the function.
+ *
+ * Nothing says that there is anything on `roles`. So a caller without permission
+ * to look there gets a warning, and a function without bindings needs no RAM access.
  */
 export const removePermissions = Effect.fn(function* (
   c: Client,
@@ -93,7 +96,16 @@ export const removePermissions = Effect.fn(function* (
   for (const roleName of new Set([old?.roleName, keep?.roleName, ...roles])) {
     if (!roleName) continue;
     const isOld = roleName === old?.roleName;
-    const found = yield* listBound(c, roleName, names.policyPrefix);
+    const known = isOld || roleName === keep?.roleName;
+    const found = yield* listBound(c, roleName, names.policyPrefix).pipe(
+      Effect.catchIf(
+        (e) => !known && e instanceof AliyunApiError && e.status === 403,
+        (e) =>
+          Effect.logWarning(
+            `Could not look for permissions that a failed deployment may have left on RAM role ${roleName}: ${e.message}`,
+          ).pipe(Effect.as(undefined)),
+      ),
+    );
     const policies = new Set([...(isOld ? [old.policyName] : []), ...(found ?? [])]);
     if (keep) policies.delete(keep.policyName);
     for (const policyName of policies) yield* revokeBound(c, { roleName, policyName });
