@@ -5,7 +5,15 @@ import { Effect, Redacted } from "effect";
 import { z } from "zod";
 import { kvstoreArn } from "../Arn.js";
 import { AliyunApiError, invalid, isRejection, poll, type AliyunError } from "../Errors.js";
-import { ifItFits, optional, physical, provider, replacement, stillThere } from "../Lifecycle.js";
+import {
+  approved,
+  ifItFits,
+  optional,
+  physical,
+  provider,
+  replacement,
+  stillThere,
+} from "../Lifecycle.js";
 import { isOwnedBy, ownedBy, tagged } from "../OwnerTag.js";
 import { findInPages } from "../Pagination.js";
 import { whilePropagating } from "../Propagation.js";
@@ -355,12 +363,12 @@ export const instanceProvider = provider(Instance, (client) => ({
       if (problem) return yield* invalid(problem);
       const c = yield* client(news.region);
       const password = Redacted.value(news.password);
-      const known = output
-        ? (yield* stillThere(
-            `KVStore instance ${output.instanceId}`,
-            describe(c, output.instanceId),
-          )).InstanceId
-        : ((yield* findOwn(c, instanceId)) ?? (yield* adoptable(c, news)))?.InstanceId;
+      const own = output
+        ? yield* stillThere(`KVStore instance ${output.instanceId}`, describe(c, output.instanceId))
+        : yield* findOwn(c, instanceId);
+      const adopted = own ? undefined : yield* adoptable(c, news);
+      yield* approved("KVStore instance", instanceId, "instanceId", adopted?.InstanceId);
+      const known = (own ?? adopted)?.InstanceId;
       const id =
         known ??
         (yield* c.rpc(

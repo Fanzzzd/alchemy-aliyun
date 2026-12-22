@@ -4,7 +4,15 @@ import { randomUUID } from "node:crypto";
 import { Effect } from "effect";
 import { z } from "zod";
 import { invalid } from "../Errors.js";
-import { makingRoom, optional, physical, provider, replacement, stillThere } from "../Lifecycle.js";
+import {
+  approved,
+  makingRoom,
+  optional,
+  physical,
+  provider,
+  replacement,
+  stillThere,
+} from "../Lifecycle.js";
 import { findInPages } from "../Pagination.js";
 import type { Client } from "../Protocol/client.js";
 import type { Params } from "../Protocol/common.js";
@@ -171,6 +179,9 @@ export const snatEntryProvider = provider(SnatEntry, (client) => {
               get(c, snatTableId, output.snatEntryId),
             )
           : yield* occupying(c, news);
+        // A generated name is unique, so an entry that has it comes from this resource.
+        if (known && !output && (news.name || known.name !== name))
+          yield* approved("SNAT entry", instanceId, "snatEntryId", known.snatEntryId);
         const snatEntryId =
           known?.snatEntryId ??
           (yield* whenFree(

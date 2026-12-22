@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Effect } from "effect";
 import * as Aliyun from "../src/index.ts";
-import { adopting, byHand, idsOf, network, rowOf } from "./network.ts";
+import { adopting, byHand, idsOf, network, rightAfter, rowOf } from "./network.ts";
 import { failure, halfway, inCloud, lost, type World } from "./world.ts";
 
 const { VPC } = Aliyun;
@@ -208,6 +208,61 @@ describe("RouteEntry", () => {
       // The routes to the switches of a VPC are not anybody's to take.
       const local = route({ destinationCidrBlock: "10.0.1.0/24", name: "local" });
       expect(await adopting(w, local)).toContain("belongs to Alibaba Cloud");
+    }),
+  );
+  /** Give every table a new route to one of the gateways, as somebody else would. */
+  const byOthers = (w: World, NextHopId: string, DestinationCidrBlock = "0.0.0.0/0") => {
+    for (const row of routes(w))
+      if (row.RouteEntryName === "by-hand") w.cloud.net.delete(row.RouteEntryId);
+    const to = { DestinationCidrBlock, NextHopType: "NatGateway", NextHopId };
+    for (const RouteTableId of idsOf(w, "vtb"))
+      byHand(w, "CreateRouteEntry", { ...to, RouteTableId, RouteEntryName: "by-hand" });
+  };
+  const names = (w: World) => routes(w).map((row) => row.RouteEntryName);
+  const isLook = (action: string, form: Record<string, string>) =>
+    action === "DescribeRouteEntryList" && Boolean(form.DestinationCidrBlock);
+  it.each([{}, { name: "mine" }])(
+    "does not take over a route that appears after the look for one: %j",
+    (named) =>
+      inCloud(async (w) => {
+        await w.deploy(route({}, false));
+        const [nextHopId] = idsOf(w, "ngw");
+        rightAfter(w, isLook, () => byOthers(w, nextHopId));
+        const wanted = route({ nextHopId, ...named });
+        expect(await failure(w, wanted)).toContain("this resource did not create it");
+        expect(names(w)).toEqual(["by-hand", "by-hand"]);
+        expect([w.count("CreateRouteEntry"), w.count("ModifyRouteEntry")]).toEqual([0, 0]);
+        // Nor does the state have it, or this would be an update.
+        expect(await failure(w, wanted)).toContain("not owned");
+        const taken = await w.adopt(route({ nextHopId, name: "taken" }));
+        expect(taken.outputs).toMatchObject({ name: "taken" });
+        expect(w.count("CreateRouteEntry")).toBe(0);
+      })(),
+  );
+  it(
+    "takes over the route that was approved in a replacement, and none in its place",
+    inCloud(async (w) => {
+      await w.deploy(route({}, false));
+      const [first, second] = idsOf(w, "ngw");
+      const to = (nextHopId: string, destinationCidrBlock: string) =>
+        route({ nextHopId, destinationCidrBlock, name: "mine" });
+      const [one, two] = ["192.0.2.0/24", "198.51.100.0/24"];
+      await w.deploy(to(first, one));
+      // Another target: the table takes both routes, and Alchemy hands on what was approved.
+      byOthers(w, first, two);
+      expect(await failure(w, to(first, two))).toContain("not owned");
+      await w.adopt(to(first, two));
+      expect(names(w).toSorted()).toEqual(["by-hand", "mine"]);
+
+      // Another gateway for the same target: the old route goes first, and nothing is handed on.
+      const isDelete = (action: string) => action === "DeleteRouteEntry";
+      rightAfter(w, isDelete, () => byOthers(w, second, two));
+      const swapped = await adopting(w, to(second, two));
+      expect(swapped).toContain("this resource did not create it");
+      expect(names(w)).toEqual(["by-hand", "by-hand"]);
+      expect([w.count("CreateRouteEntry"), w.count("ModifyRouteEntry")]).toEqual([1, 1]);
+      await w.adopt(to(second, two));
+      expect(names(w).toSorted()).toEqual(["by-hand", "mine"]);
     }),
   );
   it(

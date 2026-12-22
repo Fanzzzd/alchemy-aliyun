@@ -12,7 +12,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { collect as collectProtocol, operationsIn } from "./audit-protocol.mjs";
 import { collect as collectServices } from "./audit-services.mjs";
-import { PLACE, PROJECT, SECRET_KEY, TARGET } from "./lib/bindings.mjs";
+import { DOMAIN, PLACE, PROJECT, SECRET_KEY, TARGET } from "./lib/bindings.mjs";
 import {
   documentedPermission,
   hostsOf,
@@ -76,6 +76,7 @@ const readable = (resource) =>
     .replaceAll(PLACE.account, "{account}")
     .replaceAll(PROJECT, "{project}")
     .replaceAll(SECRET_KEY, "{encryptionKeyId}")
+    .replaceAll(DOMAIN, "{target}")
     .replaceAll(TARGET, "{target}");
 /** Each action of some statements, with the resource it is on. */
 const grantsIn = (statements) =>
@@ -230,7 +231,7 @@ ${table(["Service", "Name", "API", "Resources", "Bindings"], overview)}
 How to read the tables:
 
 - \`{region}\`, \`{account}\` and other names in braces stand for your values, and \`{target}\` for the name or ID of what a binding is bound to.
-- A binding whose target does not say where it is, such as \`{ bucketName: "uploads" }\`, grants the same on \`*\` in place of the region and the account.
+- A binding whose target does not say where it is, such as \`{ bucketName: "uploads" }\`, grants the same on \`*\` in place of the region and the account. Only a DNS binding grants on the domain in the account that deploys, and refuses a target that is not one domain.
 - **Checked on** is what the API metadata lists. An action with \`*\` there has to be allowed on \`*\`, because the metadata names no narrower resource.
 - A deployment that creates functions also needs \`ram:PassRole\` on the role of each function, and on the role of each \`OSS.BucketEventSource\`.
 - The state store in OSS needs \`oss:GetObject\`, \`oss:PutObject\` and \`oss:DeleteObject\` on the objects of its bucket, and \`oss:ListObjects\` on the bucket. \`autoBootstrap\` and \`stateLifecycle\` also need \`oss:GetBucketInfo\` and the operations of \`OSS.Bucket\` that create, protect and delete a bucket.

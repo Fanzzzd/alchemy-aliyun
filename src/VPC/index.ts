@@ -2,7 +2,7 @@ import { Resource } from "alchemy/Resource";
 import { Unowned } from "alchemy/AdoptPolicy";
 import { Effect } from "effect";
 import { z } from "zod";
-import { ifItFits, physical, provider, optional, replacement } from "../Lifecycle.js";
+import { approved, ifItFits, physical, provider, optional, replacement } from "../Lifecycle.js";
 import { invalid } from "../Errors.js";
 import type { Client } from "../Protocol/client.js";
 import { deletion, destroy, getSwitch, ready, type Base } from "./api.js";
@@ -198,6 +198,7 @@ export const vpcProvider = provider(Vpc, (client) => ({
         Description: news.description ?? "",
       };
       const known = output ?? (yield* adoptableVpc(c, news));
+      if (!output) yield* approved("VPC", instanceId, "vpcId", known?.vpcId);
       const key =
         known?.vpcId ??
         (yield* c.rpc(
@@ -246,6 +247,7 @@ export const switchProvider = provider(VSwitch, (client) => ({
         Description: news.description ?? "",
       };
       const known = output ?? (yield* adoptableSwitch(c, news));
+      if (!output) yield* approved("switch", instanceId, "vSwitchId", known?.vSwitchId);
       const key =
         known?.vSwitchId ??
         (yield* c.rpc(
@@ -310,6 +312,8 @@ export const groupProvider = provider(SecurityGroup, (client) => ({
         Description: news.description ?? "",
       };
       const known = output ?? (yield* adoptableGroup(c, news));
+      if (!output)
+        yield* approved("security group", instanceId, "securityGroupId", known?.securityGroupId);
       const key =
         known?.securityGroupId ??
         (yield* c.rpc(

@@ -4,7 +4,15 @@ import { randomUUID } from "node:crypto";
 import { Effect } from "effect";
 import { z } from "zod";
 import { invalid } from "../Errors.js";
-import { makingRoom, optional, physical, provider, replacement, stillThere } from "../Lifecycle.js";
+import {
+  approved,
+  makingRoom,
+  optional,
+  physical,
+  provider,
+  replacement,
+  stillThere,
+} from "../Lifecycle.js";
 import { findByToken } from "../Pagination.js";
 import type { Client } from "../Protocol/client.js";
 import type { Params } from "../Protocol/common.js";
@@ -206,6 +214,9 @@ export const routeEntryProvider = provider(RouteEntry, (client) => {
           : yield* occupying(c, news);
         const problem = known && usable(known, news);
         if (problem) return yield* problem;
+        // A generated name is unique, so a route that has it comes from this resource.
+        if (known && !output && (news.name || known.name !== name))
+          yield* approved("route", instanceId, "routeEntryId", known.routeEntryId);
         const routeEntryId =
           known?.routeEntryId ??
           (yield* whenFree(

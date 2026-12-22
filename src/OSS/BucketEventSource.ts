@@ -102,14 +102,35 @@ const get = (c: Client, functionName: string, triggerName: string) =>
 /** RAM does not tell upper from lower case in the name of a role. */
 const isSame = (a: string | null | undefined, b: string) => a?.toLowerCase() === b.toLowerCase();
 
-/** Whether a trigger is the one of this event source, and not another one of the same name. */
+/** Object Storage Service writes the region of a bucket without its usual prefix. */
+const sourceArnOf = (c: Client, bucketName: string) =>
+  Effect.map(c.accountId, (accountId) =>
+    acsArn({ service: "oss", region: c.region, accountId, resource: bucketName }),
+  );
+/**
+ * Whether a trigger is the one of this event source, and not another one of the same name. It
+ * has to be for the same bucket. The ID that state recorded decides, because another trigger can
+ * have the same role. Only the trigger of a create that failed halfway is known by its role,
+ * whose name is unique.
+ */
 const isOwn = (
   live: z.infer<typeof triggerSchema>,
-  roleArn: string,
-  output?: BucketEventSourceAttributes,
+  expected: { sourceArn: string; roleArn: string; triggerId: string | undefined },
 ) =>
-  isSame(live.invocationRole, roleArn) ||
-  (output?.triggerId !== undefined && live.triggerId === output.triggerId);
+  live.triggerType === "oss" &&
+  live.sourceArn === expected.sourceArn &&
+  (expected.triggerId === undefined
+    ? isSame(live.invocationRole, expected.roleArn)
+    : live.triggerId === expected.triggerId);
+/** The trigger that state recorded, if it is still there. */
+const recorded = Effect.fn(function* (c: Client, output: BucketEventSourceAttributes) {
+  const live = yield* get(c, output.functionName, output.triggerName);
+  const sourceArn = yield* sourceArnOf(c, output.bucketName);
+  const { triggerId, permissions } = output;
+  return live && isOwn(live, { sourceArn, triggerId, roleArn: permissions.roleArn })
+    ? live
+    : undefined;
+});
 
 /** The props that say what the event source is, whether they have values yet or not. */
 interface Identity {
@@ -178,8 +199,7 @@ const planOf = Effect.fn(function* (
   return {
     names,
     statements,
-    // Object Storage Service writes the region of a bucket without its usual prefix.
-    sourceArn: acsArn({ service: "oss", region: c.region, accountId, resource: bucketName }),
+    sourceArn: yield* sourceArnOf(c, bucketName),
     attributes: { bucketName, functionName, triggerName, region: c.region, permissions },
   };
 });
@@ -214,11 +234,8 @@ export const bucketEventSourceProvider = provider(BucketEventSource, (client) =>
     read: ({ id, instanceId, olds, output }) =>
       Effect.gen(function* () {
         if (output) {
-          const c = yield* client(output.region);
-          const live = yield* get(c, output.functionName, output.triggerName);
-          return live && isOwn(live, output.permissions.roleArn, output)
-            ? { ...output, triggerId: live.triggerId }
-            : undefined;
+          const live = yield* recorded(yield* client(output.region), output);
+          return live && { ...output, triggerId: live.triggerId };
         }
         if (!olds?.bucket?.bucketName || !olds.function?.functionName) return;
         const c = yield* connectTo(olds);
@@ -229,7 +246,8 @@ export const bucketEventSourceProvider = provider(BucketEventSource, (client) =>
         const live = yield* get(c, functionName, triggerName);
         const qualifier = live?.qualifier ?? "LATEST";
         const found = { ...attributes, triggerId: live?.triggerId, qualifier };
-        if (live && isOwn(live, permissions.roleArn)) return found;
+        const { roleArn } = permissions;
+        if (live && isOwn(live, { sourceArn, roleArn, triggerId: undefined })) return found;
         if (live?.triggerType === "oss" && live.sourceArn === sourceArn) return Unowned(found);
         // A create that failed halfway can leave the role, which then goes with this. Another
         // trigger of the same name is none of its business.
@@ -252,14 +270,15 @@ export const bucketEventSourceProvider = provider(BucketEventSource, (client) =>
         const { functionName, triggerName, permissions } = attributes;
         const read = get(c, functionName, triggerName);
         const live = yield* read;
-        if (live && !isOwn(live, permissions.roleArn, output))
+        const { roleArn } = permissions;
+        if (live && !isOwn(live, { sourceArn, roleArn, triggerId: output?.triggerId }))
           return yield* invalid(
             `The function ${functionName} already has another trigger with the name ${triggerName}`,
           );
         const payload = {
           description: "Created by Alchemy",
           qualifier,
-          invocationRole: permissions.roleArn,
+          invocationRole: roleArn,
           triggerConfig: JSON.stringify({
             events,
             filter: { key: { prefix, suffix } },
@@ -280,14 +299,19 @@ export const bucketEventSourceProvider = provider(BucketEventSource, (client) =>
                   { ...payload, triggerName, triggerType: "oss", sourceArn },
                   z.unknown(),
                 ),
-            rolePending(!isSame(live?.invocationRole, permissions.roleArn)),
+            rolePending(!isSame(live?.invocationRole, roleArn)),
           ),
-          settle: readBack(c, "FC trigger " + triggerName, read, (row) =>
-            isSame(row.invocationRole, permissions.roleArn),
+          settle: readBack(
+            c,
+            "FC trigger " + triggerName,
+            read,
+            (row) =>
+              isSame(row.invocationRole, roleArn) &&
+              isOwn(row, { sourceArn, roleArn, triggerId: live?.triggerId }),
           ),
           // A trigger that is not there yet may still come, and then needs the role.
           keptOldRole: read.pipe(
-            Effect.map((row) => !!row && !isSame(row.invocationRole, permissions.roleArn)),
+            Effect.map((row) => !!row && !isSame(row.invocationRole, roleArn)),
           ),
         });
         yield* removePermissions(c, names, { old: output?.permissions, keep: permissions });
@@ -297,8 +321,7 @@ export const bucketEventSourceProvider = provider(BucketEventSource, (client) =>
       Effect.gen(function* () {
         const c = yield* client(output.region);
         const { functionName, triggerName, permissions } = output;
-        const live = yield* get(c, functionName, triggerName);
-        if (live && isOwn(live, permissions.roleArn, output))
+        if (yield* recorded(c, output))
           yield* optional(
             c.fc(
               "DeleteTrigger",

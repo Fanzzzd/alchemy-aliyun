@@ -276,7 +276,7 @@ export const handler = (event: Buffer, context: AliyunBindings.FcInvocationConte
 | `MNS.PublishMessage` | `mns:PublishMessage` on the messages of that topic | |
 | `SLS.PutLogs`, `SLS.GetLogs` | `log:PostLogStoreLogs`, `log:GetLogStoreLogs` on that logstore | |
 | `CR.GetAuthorizationToken` | `cr:GetAuthorizationToken` on that instance | |
-| `DNS.DescribeDomainRecords`, `DNS.AddDomainRecord` | `alidns:DescribeDomainRecords`, `alidns:AddDomainRecord` on that domain | |
+| `DNS.DescribeDomainRecords`, `DNS.AddDomainRecord` | `alidns:DescribeDomainRecords`, `alidns:AddDomainRecord` on that one domain, in the account that deploys. A wildcard is refused | |
 
 Two options widen a grant, and both are off unless you set them where you bind:
 
@@ -329,14 +329,14 @@ Use `AliyunBindings.withClient()` for an API without a binding, and `RAM.evaluat
 
 ### Adoption and safety contracts
 
-- Existing resources require explicit adoption: `adoptId` for `VPC.Vpc`, `VPC.VSwitch`, `VPC.SecurityGroup`, `RDS.ServerlessPostgres` and `KVStore.Instance`, and Alchemy's `--adopt` for what has a name of its own, such as buckets, functions, domains and routes. Verify existing resource properties before adopting.
+- Existing resources require explicit adoption: `adoptId` for `VPC.Vpc`, `VPC.VSwitch`, `VPC.SecurityGroup`, `RDS.ServerlessPostgres` and `KVStore.Instance`, and Alchemy's `--adopt` for what has a name of its own, such as buckets, functions, domains and routes. Verify existing resource properties before adopting. A resource that appears between the plan and the change is refused as well, and the next deployment can adopt it.
 - `RDS.ServerlessPostgres` rejects storage shrinking and refuses replacement or deletion while `deletionProtection` is enabled; apply `deletionProtection: false` in a separate deployment first.
 - Omitting `ssl` on `RDS.ServerlessPostgres` disables TLS (`sslEnabled: false`), including on adoption. Keep `ssl: { enabled: true }` in the declaration to retain TLS.
 - `RDS.ServerlessPostgres` creates missing accounts and databases and calls `rds:GrantAccountPrivilege` (`DBOwner`) when an account is recreated or reported without ownership on the target database.
 - `KVStore.Instance` refuses replacement and deletion until `deletionProtection: false` is deployed. `forceUpgrade: true` changes the size even when Alibaba Cloud advises against it.
 - A NAT gateway puts a route for `0.0.0.0/0` into the system route table of its VPC. A `VPC.RouteEntry` for the same route needs `--adopt`.
 - Moving a switch from one `VPC.RouteTable` to another takes two deployments: remove it from the first, then add it to the second.
-- `OSS.BucketEventSource` refuses a trigger of the same name that is not its own, and leaves it alone when the stack is destroyed.
+- `OSS.BucketEventSource` refuses a trigger of the same name that is not its own, and leaves it alone when the stack is destroyed. Its own trigger has the ID it recorded and is for its bucket.
 - Some changes to a `KMS.Secret`, `SLS.Project`, `CAS.Certificate` or `MNS.Subscription` replace it. With a name of your own, the old one is deleted first, because the name can exist only once. `SLS.Project` then loses its logs. A `KMS.Secret` keeps its name through its recovery window, so such a replacement fails until `forceDeleteWithoutRecovery: true` is deployed. Generated names avoid all of this.
 - A `CAS.Certificate` with other contents under the same name is refused, also when it shows up during the deployment. `--adopt` deletes it and uploads yours.
 - Elsewhere `--adopt` refuses what cannot be changed to match: an `MNS.Subscription` with another `endpoint`, `filterTag` or `notifyContentFormat`, an `SLS.Project` with another `dataRedundancyType`, and a `KMS.Secret` with another key or instance.

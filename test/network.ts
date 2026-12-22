@@ -13,7 +13,7 @@ export const byHand = (
   w: World,
   action: string,
   form: Record<string, string>,
-  service: "vpc" | "kvstore" | "alidns" = "vpc",
+  service: "vpc" | "ecs" | "kvstore" | "alidns" = "vpc",
 ) => {
   const { status, body } = w.cloud.services.rpc(service, action, form);
   if (status !== 200) throw Error(String(body));
@@ -34,12 +34,31 @@ export const adopting = (w: World, stack: Parameters<World["adopt"]>[0]) =>
     () => "adopted",
     (e: unknown) => String(e),
   );
-/** Keep what is sent to an operation from here on. */
-export const formsOf = (w: World, action: string) => {
-  const forms: Record<string, string>[] = [];
+type Form = Record<string, string>;
+/** Let somebody else act right after the answer to the first request that `when` picks. */
+export const rightAfter = (
+  w: World,
+  when: (action: string, form: Form) => boolean,
+  act: () => void,
+) => {
   const { services } = w.cloud;
   const answer = services.rpc;
-  services.rpc = (service: string, name: string, form: Record<string, string>) => {
+  let waiting = true;
+  services.rpc = (service: string, action: string, form: Form) => {
+    const result = answer(service, action, form);
+    if (waiting && when(action, form)) {
+      waiting = false;
+      act();
+    }
+    return result;
+  };
+};
+/** Keep what is sent to an operation from here on. */
+export const formsOf = (w: World, action: string) => {
+  const forms: Form[] = [];
+  const { services } = w.cloud;
+  const answer = services.rpc;
+  services.rpc = (service: string, name: string, form: Form) => {
     if (name === action) forms.push(form);
     return answer(service, name, form);
   };

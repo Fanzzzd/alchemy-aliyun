@@ -4,10 +4,11 @@ import { Resource } from "alchemy/Resource";
 import { Effect } from "effect";
 import { z } from "zod";
 import { alidnsArn } from "../Arn.js";
-import { invalid } from "../Errors.js";
+import { checked, invalid } from "../Errors.js";
 import { optional, provider, replacement } from "../Lifecycle.js";
 import { readBack } from "../Propagation.js";
 import type { Client } from "../Protocol/client.js";
+import { canonicalDomain } from "./api.js";
 
 export interface DomainProps {
   /** The domain, such as `example.com`. Changing it replaces the resource. */
@@ -80,9 +81,7 @@ export const domainProvider = provider(Domain, (client) => ({
   reconcile: ({ news, output }) =>
     Effect.gen(function* () {
       const c = yield* client();
-      const domainName = normalize(news.domainName);
-      if (!z.hostname().safeParse(domainName).success || !domainName.includes("."))
-        return yield* invalid(`Invalid domain name ${JSON.stringify(news.domainName)}`);
+      const domainName = yield* checked(() => canonicalDomain(news.domainName));
       // One that is there already makes this fail, so nothing is taken over by accident.
       if (!output) yield* c.rpc("alidns", "AddDomain", { DomainName: domainName }, z.unknown());
       const live = yield* readBack(c, "DNS domain " + domainName, get(c, domainName));

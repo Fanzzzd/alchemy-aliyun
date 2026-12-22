@@ -12,7 +12,7 @@ The right column describes `@alchemy.run/aws`, the largest provider of Alchemy, 
 | 2 | Types and build, `check-types` | `tsc` finds an error, an entry of `package.json#exports` has no file, a relative import does not resolve, or two entries load the same module twice | Type check and a check of its `exports` |
 | 3 | Completeness and minimal grants, `audit:services` | A resource or binding is not exported, registered or tested. Or a binding asks for more than its one operation on its one target, in any combination of its options | No step. `scripts/audit-service.ts` compares a service with its API to find missing operations, and is run by hand |
 | 4 | Wire protocol, `audit:protocol` | A request differs from the documentation in host, version, method, path, parameters or signature, or the request of a binding in a single byte of its body | No step. Requests come from the generated client `@distilled.cloud/aws`, which has a repository of its own |
-| 5 | Mutation tests of gates 3 and 4, `test/audit-gates.test.ts` | One of 98 deliberate mistakes in a copy of the repository gets past the audit that should find it | No step |
+| 5 | Mutation tests of gates 3 and 4, `test/audit-gates.test.ts` | One of 101 deliberate mistakes in a copy of the repository gets past the audit that should find it | No step |
 | 6 | Offline RAM simulator, `RAM.evaluateRamPolicy` | A test deploys or runs a function whose role lacks a permission. The emulated account decides every request with the policies that were really attached | No offline simulator found. It has bindings to the online one of AWS, `SimulateCustomPolicy` |
 | 7 | Two time zones, `test:timezones` | Any test fails in `UTC` or in `Asia/Shanghai` | No step |
 | 8 | `publint --strict` | The published files and `package.json` disagree | No step. The published package passes it |
@@ -25,7 +25,7 @@ The right column describes `@alchemy.run/aws`, the largest provider of Alchemy, 
 
 ### Grants are run, not read (3)
 
-`audit:services` binds every binding to a stand-in host and looks at the statements the host receives. It repeats this with every combination of options that are missing, `undefined`, `false`, `true` or the text `"false"`: 235 calls for 25 bindings. A grant must name full ARNs. With a target that says where it is, the region and the account must be exactly those. `*` as an action or as a whole resource never passes. An API without resources needs a written reason in the source, and no binding uses that exception today.
+`audit:services` binds every binding to a stand-in host and looks at the statements the host receives. It repeats this with every combination of options that are missing, `undefined`, `false`, `true` or the text `"false"`: 235 calls for 25 bindings. A grant must name full ARNs. With a target that says where it is, the region and the account must be exactly those. A domain with only a name gets the account that deploys, and a DNS binding has to refuse nine targets that are not one domain, such as `*`. `*` as an action or as a whole resource never passes. An API without resources needs a written reason in the source, and no binding uses that exception today.
 
 For comparison, the 3011 binding layers of `@alchemy.run/aws` grant on `Resource: ["*"]` in 268 places. Many AWS actions accept nothing narrower, so this is no count of mistakes. Its repository has no check that tells the two apart.
 

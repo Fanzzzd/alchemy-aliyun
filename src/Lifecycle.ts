@@ -1,4 +1,5 @@
 import { Effect, Option } from "effect";
+import { Unowned } from "alchemy/AdoptPolicy";
 import * as Provider from "alchemy/Provider";
 import type { ResourceBinding, ResourceClass, ResourceLike } from "alchemy/Resource";
 import { createPhysicalName } from "alchemy/PhysicalName";
@@ -13,12 +14,63 @@ import { AliyunNotFoundError, AliyunValidationError, invalid } from "./Errors.js
 import { DEFAULT_ALIYUN_REGION, Region } from "./Region.js";
 
 type Context = Stack | Stage | ResourceContext;
+type Service<R extends ResourceLike> = Provider.ProviderServiceInput<
+  R,
+  Context,
+  Context,
+  never,
+  Context,
+  Context
+>;
+/**
+ * What the last `read` of a new resource found and marked as somebody else's, by the instance
+ * that asked. Alchemy only goes on from there if the user approved the adoption.
+ */
+const offers = new Map<string, object>();
+const remembersOffers = <R extends ResourceLike>(service: Service<R>): Service<R> => {
+  const { read } = service;
+  if (!read) return service;
+  return {
+    ...service,
+    read: (input) =>
+      Effect.suspend(() => {
+        if (!input.output) offers.delete(input.instanceId);
+        return read(input);
+      }).pipe(
+        Effect.tap((found) =>
+          Effect.sync(() => {
+            if (found && !input.output && Unowned.is(found)) offers.set(input.instanceId, found);
+          }),
+        ),
+      ),
+  };
+};
 export const provider = <R extends ResourceLike>(
   resource: ResourceClass<R>,
-  make: (
-    client: typeof AliyunEnvironment.Service,
-  ) => Provider.ProviderServiceInput<R, Context, Context, never, Context, Context>,
-) => Provider.effect(resource, Effect.map(AliyunEnvironment, make));
+  make: (client: typeof AliyunEnvironment.Service) => Service<R>,
+) =>
+  Provider.effect(
+    resource,
+    Effect.map(AliyunEnvironment, (client) => remembersOffers(make(client))),
+  );
+/**
+ * A reconciliation that has no attributes to go by calls this before it touches a resource it
+ * found and cannot prove to be its own. `read` may have run long before that, so whatever
+ * appeared since is somebody else's. The one resource that passes is the one `read` offered
+ * and the user approved. Alchemy hands that on as `output`, except to a replacement that waits
+ * until the old resource is gone.
+ */
+export const approved = (what: string, instanceId: string, key: string, id: string | undefined) =>
+  Effect.suspend(() => {
+    const offer = offers.get(instanceId);
+    return id === undefined || (offer && Reflect.get(offer, key) === id)
+      ? Effect.void
+      : Effect.fail(
+          invalid(
+            `The ${what} ${id} is already there, and this resource did not create it. Deploy again with --adopt to take it over`,
+          ),
+        );
+  });
 export const physical = (id: string, instanceId: string, name?: string) =>
   name
     ? Effect.succeed(name)

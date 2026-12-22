@@ -6,6 +6,7 @@ import { Effect } from "effect";
 import { z } from "zod";
 import { invalid, poll } from "../Errors.js";
 import {
+  approved,
   ifItFits,
   makingRoom,
   optional,
@@ -190,12 +191,13 @@ export const routeTableProvider = provider(RouteTable, (client) => {
         const c = yield* client(news.region);
         const name = yield* physical(id, instanceId, news.name);
         const wanted = [...new Set(news.vSwitchIds)];
-        const known = output
+        const own = output
           ? yield* stillThere(`route table ${output.routeTableId}`, rowOf(c, output.routeTableId))
-          : ((yield* find(c, ownedBy(instanceId), isOwnedBy(instanceId))) ??
-            (yield* adoptable(c, news)));
+          : yield* find(c, ownedBy(instanceId), isOwnedBy(instanceId));
+        const adopted = own ? undefined : yield* adoptable(c, news);
+        yield* approved("route table", instanceId, "routeTableId", adopted?.RouteTableId);
         const routeTableId =
-          known?.RouteTableId ??
+          (own ?? adopted)?.RouteTableId ??
           (yield* whenFree(
             c,
             c.rpc(

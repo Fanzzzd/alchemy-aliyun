@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Effect } from "effect";
 import * as Aliyun from "../src/index.ts";
-import { adopting, byHand, idsOf, network, rowOf } from "./network.ts";
+import { adopting, byHand, idsOf, network, rightAfter, rowOf } from "./network.ts";
 import { failure, inCloud, lost, type World } from "./world.ts";
 
 const { VPC } = Aliyun;
@@ -426,6 +426,59 @@ describe("SnatEntry", () => {
       expect(w.count("CreateSnatEntry")).toBe(0);
       await w.destroy(egress({ name: "mine" })).catch(() => {});
       expect(entries(w)).toMatchObject([{ SnatEntryName: "by-hand" }]);
+    }),
+  );
+  /** Give a switch a new entry in every gateway, as somebody else would. */
+  const byOthers = (w: World, cidrBlock: string) => {
+    const vswitch = idsOf(w, "vsw").find((id) => rowOf(w, id).CidrBlock === cidrBlock) ?? "";
+    for (const id of idsOf(w, "snat"))
+      if (rowOf(w, id).SnatEntryName === "by-hand") w.cloud.net.delete(id);
+    for (const id of idsOf(w, "ngw"))
+      byHand(w, "CreateSnatEntry", {
+        SnatTableId: rowOf(w, id).SnatTableIds[0],
+        SourceVSwitchId: vswitch,
+        SnatIp: "",
+        SnatEntryName: "by-hand",
+      });
+  };
+  const isLook = (action: string, form: Record<string, string>) =>
+    action === "DescribeSnatTableEntries" && Boolean(form.SourceVSwitchId);
+  it.each([{}, { name: "mine" }])(
+    "does not take over an entry that appears after the look for one: %j",
+    (named) =>
+      inCloud(async (w) => {
+        await w.deploy(egress({}, 0));
+        rightAfter(w, isLook, () => byOthers(w, "10.0.1.0/24"));
+        expect(await failure(w, egress(named))).toContain("this resource did not create it");
+        expect(entries(w)).toMatchObject([{ SnatEntryId: "snat-1" }, { SnatEntryId: "snat-2" }]);
+        expect(entries(w).map((row) => row.SnatEntryName)).toEqual(["by-hand", "by-hand"]);
+        expect([w.count("CreateSnatEntry"), w.count("ModifySnatEntry")]).toEqual([0, 0]);
+        // Nor does the state have it, or this would be an update.
+        expect(await failure(w, egress(named))).toContain("not owned");
+        expect((await w.adopt(egress({ name: "taken" }))).outputs).toMatchObject({ name: "taken" });
+        expect(w.count("CreateSnatEntry")).toBe(0);
+      })(),
+  );
+  it(
+    "takes over the entry that was approved in a replacement, and none in its place",
+    inCloud(async (w) => {
+      const names = () => entries(w).map((row) => row.SnatEntryName);
+      await w.deploy(egress({ name: "mine" }));
+      byOthers(w, "10.0.2.0/24");
+      expect(await failure(w, egress({ from: "two", name: "mine" }))).toContain("not owned");
+      await w.adopt(egress({ from: "two", name: "mine" }));
+      expect(names().toSorted()).toEqual(["by-hand", "mine"]);
+      expect(w.count("CreateSnatEntry")).toBe(1);
+
+      await w.deploy(egress({ name: "mine" }));
+      byOthers(w, "10.0.2.0/24");
+      const isDelete = (action: string) => action === "DeleteSnatEntry";
+      rightAfter(w, isDelete, () => byOthers(w, "10.0.2.0/24"));
+      const swapped = await adopting(w, egress({ from: "two", name: "mine" }));
+      expect(swapped).toContain("this resource did not create it");
+      expect(names()).toEqual(["by-hand", "by-hand"]);
+      await w.adopt(egress({ from: "two", name: "mine" }));
+      expect(names().toSorted()).toEqual(["by-hand", "mine"]);
     }),
   );
   it(

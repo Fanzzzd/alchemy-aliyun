@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Effect, Redacted } from "effect";
 import * as Aliyun from "../src/index.ts";
-import { adopting, byHand, formsOf, network, zoneId } from "./network.ts";
+import { adopting, byHand, formsOf, network, rightAfter, zoneId } from "./network.ts";
 import { failure, inCloud, lost, type World } from "./world.ts";
 
 const { KVStore } = Aliyun;
@@ -29,6 +29,22 @@ const urlOf = (outputs: unknown) =>
 /** The operations that change an instance, in order. */
 const changes = (w: World, since: number) =>
   w.cloud.actions.slice(since).filter((action) => /^(Create|Modify|Reset|Delete)/.test(action));
+
+/** Somebody else makes an instance in the first switch of the network. */
+const makeByHand = (w: World) => {
+  const vswitch = [...w.cloud.net.values()].find((row) => row.CidrBlock === "10.0.1.0/24");
+  const form = {
+    VpcId: String(vswitch?.VpcId),
+    VSwitchId: String(vswitch?.VSwitchId),
+    ZoneId: zoneId,
+    NetworkType: "VPC",
+    InstanceType: "Redis",
+    InstanceClass: "redis.shard.small.2.ce",
+    EngineVersion: "7.0",
+    Password: "Unknown_1",
+  };
+  byHand(w, "CreateInstance", form, "kvstore");
+};
 
 describe("KVStore.Instance", () => {
   it(
@@ -240,18 +256,7 @@ describe("KVStore.Instance", () => {
     "is taken over only when told to, and only the one that was asked for",
     inCloud(async (w) => {
       await w.deploy(network);
-      const vswitch = [...w.cloud.net.values()].find((row) => row.CidrBlock === "10.0.1.0/24");
-      const form = {
-        VpcId: String(vswitch?.VpcId),
-        VSwitchId: String(vswitch?.VSwitchId),
-        ZoneId: zoneId,
-        NetworkType: "VPC",
-        InstanceType: "Redis",
-        InstanceClass: "redis.shard.small.2.ce",
-        EngineVersion: "7.0",
-        Password: "Unknown_1",
-      };
-      byHand(w, "CreateInstance", form, "kvstore");
+      makeByHand(w);
       const adopt = (change: Change = {}) => cacheWith({ adoptId: "r-1", ...change });
       expect(await failure(w, adopt())).toContain("not owned");
       expect(rowIn(w).passwords).toEqual({ "r-1": "Unknown_1" });
@@ -270,6 +275,28 @@ describe("KVStore.Instance", () => {
       expect(w.count("CreateInstance")).toBe(0);
       await w.destroy(adopt());
       expect(cachesIn(w)).toEqual([]);
+    }),
+  );
+  it(
+    "does not take over an instance that only appears after the look for it",
+    inCloud(async (w) => {
+      await w.deploy(network);
+      const since = w.cloud.actions.length;
+      rightAfter(
+        w,
+        (action) => action === "DescribeInstanceAttribute",
+        () => makeByHand(w),
+      );
+      const stack = cacheWith({ adoptId: "r-1" });
+      expect(await failure(w, stack)).toContain("r-1 is already there, and this resource did not");
+      const row = structuredClone(rowIn(w));
+      expect(row).toMatchObject({ InstanceName: "", passwords: { "r-1": "Unknown_1" } });
+      // The next look finds it, and leaves the decision to the user.
+      expect(await failure(w, stack)).toContain("not owned");
+      expect(rowIn(w)).toEqual(row);
+      expect(changes(w, since)).toEqual([]);
+      expect((await w.adopt(stack)).outputs).toMatchObject({ instanceId: "r-1", name: "cache" });
+      expect(w.count("CreateInstance")).toBe(0);
     }),
   );
   it(

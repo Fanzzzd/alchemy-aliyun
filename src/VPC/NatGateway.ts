@@ -6,6 +6,7 @@ import { Effect } from "effect";
 import { z } from "zod";
 import { invalid, poll } from "../Errors.js";
 import {
+  approved,
   ifItFits,
   makingRoom,
   optional,
@@ -300,12 +301,13 @@ export const natGatewayProvider = provider(NatGateway, (client) => ({
       const networkType = news.networkType ?? identityDefaults.networkType;
       if (networkType === "intranet" && wanted.length)
         return yield* invalid("Only an internet NAT gateway takes elastic IP addresses");
-      const known = output
+      const own = output
         ? yield* stillThere(`NAT gateway ${output.natGatewayId}`, rowOf(c, output.natGatewayId))
-        : ((yield* find(c, ownedBy(instanceId), isOwnedBy(instanceId))) ??
-          (yield* adoptable(c, news)));
+        : yield* find(c, ownedBy(instanceId), isOwnedBy(instanceId));
+      const adopted = own ? undefined : yield* adoptable(c, news);
+      yield* approved("NAT gateway", instanceId, "natGatewayId", adopted?.NatGatewayId);
       const natGatewayId =
-        known?.NatGatewayId ??
+        (own ?? adopted)?.NatGatewayId ??
         (yield* whenFree(
           c,
           c.rpc(

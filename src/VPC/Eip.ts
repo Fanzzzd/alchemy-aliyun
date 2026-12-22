@@ -4,7 +4,15 @@ import { randomUUID } from "node:crypto";
 import { Effect } from "effect";
 import { z } from "zod";
 import { invalid, poll } from "../Errors.js";
-import { ifItFits, optional, physical, provider, replacement, stillThere } from "../Lifecycle.js";
+import {
+  approved,
+  ifItFits,
+  optional,
+  physical,
+  provider,
+  replacement,
+  stillThere,
+} from "../Lifecycle.js";
 import { isOwnedBy, ownedBy, tagged } from "../OwnerTag.js";
 import { findInPages } from "../Pagination.js";
 import type { Client } from "../Protocol/client.js";
@@ -167,12 +175,13 @@ export const eipProvider = provider(Eip, (client) => ({
         return yield* invalid(`The bandwidth of an EIP is a whole number from 1 to ${most} Mbit/s`);
       const c = yield* client(news.region);
       const name = yield* physical(id, instanceId, news.name);
-      const known = output
+      const own = output
         ? yield* stillThere(`EIP ${output.allocationId}`, rowOf(c, output.allocationId))
-        : ((yield* find(c, ownedBy(instanceId), isOwnedBy(instanceId))) ??
-          (yield* adoptable(c, news)));
+        : yield* find(c, ownedBy(instanceId), isOwnedBy(instanceId));
+      const adopted = own ? undefined : yield* adoptable(c, news);
+      yield* approved("EIP", instanceId, "allocationId", adopted?.AllocationId);
       const allocationId =
-        known?.AllocationId ??
+        (own ?? adopted)?.AllocationId ??
         (yield* c.rpc(
           "vpc",
           "AllocateEipAddress",

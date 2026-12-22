@@ -325,6 +325,66 @@ describe("BucketEventSource", () => {
       expect([w.count("DeleteTrigger"), own(w)]).toEqual([0, nothing]);
     }),
   );
+  const bucketB = "acs:oss:cn-hongkong:123456:uploads-b";
+  const path = "/2023-03-30/functions/one/triggers/uploads";
+  /** Somebody puts another trigger in the place of the one that is there. */
+  const swap = (w: World, change: Record<string, string>) =>
+    w.cloud.fc.set(path, { ...w.cloud.fc.get(path), ...change });
+  it.each([
+    ["another ID and bucket", { triggerId: "theirs", sourceArn: bucketB }],
+    ["another ID", { triggerId: "theirs" }],
+    ["another bucket", { sourceArn: bucketB }],
+    ["a bucket elsewhere", { sourceArn: "acs:oss:cn-shanghai:123456:uploads-a" }],
+    ["a bucket of another account", { sourceArn: "acs:oss:cn-hongkong:654321:uploads-a" }],
+    ["another type", { triggerType: "http" }],
+  ])("does not take a trigger with its role for its own if it has %s", (_, change) =>
+    inCloud(async (w) => {
+      const source = { triggerName: "uploads" };
+      await w.deploy(wired(source));
+      swap(w, change);
+      const theirs = structuredClone(triggers(w));
+      expect(theirs["one/uploads"].invocationRole).toContain("role/world-uploads-");
+      expect(await w.drifted(wired(source))).toEqual(["Uploads"]);
+      expect(await failure(w, wired({ ...source, prefix: "in/" }))).toContain(
+        "already has another trigger with the name uploads",
+      );
+      await w.deploy(wired(undefined));
+      expect(triggers(w)).toEqual(theirs);
+      expect([w.count("UpdateTrigger"), w.count("DeleteTrigger")]).toEqual([0, 0]);
+      expect(own(w)).toEqual(nothing);
+    })(),
+  );
+  it.each([
+    ["another bucket", { triggerId: "theirs", sourceArn: bucketB }],
+    ["another type", { triggerId: "theirs", triggerType: "http" }],
+  ])(
+    "does not go on with a trigger with its role after a failed create if it has %s",
+    (_, change) =>
+      inCloud(async (w) => {
+        const source = { triggerName: "uploads" };
+        w.cloud.faults.set("CreateTrigger", [{ ...broken, applied: true }]);
+        expect(await failure(w, wired(source))).toContain("InternalServerError");
+        swap(w, change);
+        const theirs = structuredClone(triggers(w));
+        for (const attempt of [failure, adopting])
+          expect(await attempt(w, wired(source))).toContain("already has another trigger");
+        await w.deploy(wired(undefined));
+        expect(triggers(w)).toEqual(theirs);
+        expect([w.count("UpdateTrigger"), w.count("DeleteTrigger")]).toEqual([0, 0]);
+      })(),
+  );
+  it(
+    "gives its trigger the role back that somebody changed",
+    inCloud(async (w) => {
+      await w.deploy(wired({ triggerName: "uploads" }));
+      const { invocationRole } = triggers(w)["one/uploads"];
+      swap(w, { invocationRole: "acs:ram::123456:role/hand" });
+      await w.deploy(wired({ triggerName: "uploads", prefix: "in/" }));
+      expect(triggers(w)["one/uploads"]).toMatchObject({ invocationRole });
+      await w.destroy(wired({ triggerName: "uploads" }));
+      expect(triggers(w)).toEqual({});
+    }),
+  );
   it(
     "refuses what cannot work before it creates a role",
     inCloud(async (w) => {

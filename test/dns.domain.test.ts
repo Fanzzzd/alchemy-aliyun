@@ -1,8 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Effect } from "effect";
 import * as Aliyun from "../src/index.ts";
-import { adopting, byHand } from "./network.ts";
-import { failure, inCloud, lost, nodeFunction, type World } from "./world.ts";
+import { adopting, byHand, rightAfter } from "./network.ts";
+import { Worker } from "./otherCloud.ts";
+import {
+  failure,
+  inCloud,
+  lost,
+  nodeFunction,
+  permissions,
+  type Bindings,
+  type World,
+} from "./world.ts";
 
 const { DNS, FC } = Aliyun;
 const domainsIn = (w: World) => [...w.cloud.services.domains.keys()];
@@ -78,6 +87,17 @@ describe("Domain", () => {
       expect(await adopting(w, zone("shop.example"))).toBe("adopted");
       await w.destroy(zone("shop.example"));
       expect(added(w)).toEqual([]);
+    }),
+  );
+  it(
+    "does not take over a domain that appears after the look for it",
+    inCloud(async (w) => {
+      const isLook = (action: string) => action === "DescribeDomainInfo";
+      rightAfter(w, isLook, () => byHand(w, "AddDomain", { DomainName: "shop.example" }, "alidns"));
+      expect(await failure(w, zone("shop.example"))).toContain("AliyunConflictError");
+      expect(await failure(w, zone("shop.example"))).toContain("not owned");
+      await w.destroy(zone("shop.example"));
+      expect([added(w), w.count("DeleteDomain")]).toEqual([["shop.example"], 0]);
     }),
   );
   it(
@@ -172,9 +192,28 @@ const add = (domain: Aliyun.DNS.DomainRef, request: Aliyun.DNS.AddDomainRecordRe
   Effect.flatMap(DNS.AddDomainRecord(domain), (run) => run(request));
 const www = { rr: "www", type: "A", value: "192.0.2.1" };
 const arnOf = (name: string, account = "123456") => `acs:alidns::${account}:domain/${name}`;
-/** References that a request has to refuse, with what it says. */
+/** References that say more or less than one domain, with what a refusal says. */
 const wrongReferences: [Aliyun.DNS.DomainRef, string][] = [
+  ...[
+    "*",
+    "*.example.app",
+    "",
+    ".",
+    "app",
+    "example.app/*",
+    "example..app",
+    "example.app..",
+    "a b.c",
+  ]
+    .flatMap((domainName) => [{ domainName }, { domainName, arn: arnOf(domainName) }])
+    .map((ref): [Aliyun.DNS.DomainRef, string] => [ref, "Invalid domain name"]),
+  [{ domainName: undefined as unknown as string }, "Invalid domain name undefined"],
+  [{ domainName: "example.app", arn: "*" }, "is not the arn of a domain"],
+  [{ domainName: "example.app", arn: "" }, "is not the arn of a domain"],
   [{ domainName: "example.app", arn: "example.app" }, "is not the arn of a domain"],
+  [{ domainName: "example.app", arn: "acs:alidns::123456:*" }, "is not the arn of a domain"],
+  [{ domainName: "example.app", arn: arnOf("example.app") + "/*" }, "is not the arn of a domain"],
+  [{ domainName: "example.app", arn: arnOf("example.app", "") }, "is not the arn of a domain"],
   [{ domainName: "example.app", arn: arnOf("*") }, "is not the arn of a domain"],
   [{ domainName: "example.app", arn: arnOf("example.app", "*") }, "is not the arn of a domain"],
   [
@@ -182,8 +221,57 @@ const wrongReferences: [Aliyun.DNS.DomainRef, string][] = [
     "is not the arn of a domain",
   ],
   [{ domainName: "example.app", arn: arnOf("app") }, "are not the same domain"],
-  [{ domainName: "example.app", arn: arnOf("example.app", "654321") }, "not in the account"],
 ];
+/** One domain, but not one of the caller. Only a request can tell. */
+const elsewhere = { domainName: "example.app", arn: arnOf("example.app", "654321") };
+/** What a request of a deployed bundle, which grants nothing any more, fails with. */
+const refusal = async (w: World, request: Effect.Effect<unknown, Error, Bindings>) => {
+  vi.stubGlobal("__ALCHEMY_RUNTIME__", true);
+  try {
+    return (await w.runWith(w.accountEnvironment, Effect.flip(request))).message;
+  } finally {
+    vi.unstubAllGlobals();
+  }
+};
+
+describe("a grant on a domain", () => {
+  it.each(wrongReferences)("is never made for %j", (reference, message) =>
+    inCloud(async (w) => {
+      for (const Binding of [DNS.DescribeDomainRecords, DNS.AddDomainRecord]) {
+        const stack = FC.Function(
+          "App",
+          Effect.gen(function* () {
+            yield* Binding(reference);
+            return { ...nodeFunction, functionName: "app" };
+          }).pipe(Effect.provide(DNS.bindings)),
+        );
+        expect(await failure(w, stack)).toContain(message);
+      }
+      expect(w.cloud.actions).toEqual([]);
+    })(),
+  );
+  it(
+    "names the account that deploys on every host",
+    inCloud(async (w) => {
+      await w.deploy(
+        Worker(
+          "Api",
+          {},
+          Effect.gen(function* () {
+            yield* DNS.DescribeDomainRecords({ domainName: "Example.App." });
+            return {};
+          }).pipe(Effect.provide(DNS.bindings)),
+        ),
+      );
+      expect(Object.values(permissions(w).policies).flat()).toContainEqual({
+        Effect: "Allow",
+        Action: ["alidns:DescribeDomainRecords"],
+        Resource: [arnOf("example.app")],
+      });
+      expect(JSON.stringify(permissions(w).policies)).not.toContain("*");
+    }),
+  );
+});
 
 describe("DescribeDomainRecords", () => {
   it(
@@ -210,7 +298,8 @@ describe("DescribeDomainRecords", () => {
     "grants a domain outside the stack by its name or by its arn",
     inCloud(async (w) => {
       await withDomain(w, () => ({ domainName: "Example.App." }));
-      expect(w.grantsOf("reader")[0].Resource).toEqual([arnOf("example.app", "*")]);
+      expect(w.grantsOf("reader")[0].Resource).toEqual([arnOf("example.app")]);
+      expect(w.grantsOf("writer")[0].Resource).toEqual([arnOf("example.app")]);
       await withDomain(w, () => ({ domainName: "example.app", arn: arnOf("example.app") }));
       expect(w.grantsOf("reader")[0].Resource).toEqual([arnOf("example.app")]);
       expect(
@@ -289,14 +378,11 @@ describe("DescribeDomainRecords", () => {
         [{ pageSize: 0 }, "whole number up to 500"],
         [{ pageSize: 501 }, "whole number up to 500"],
       ];
-      const refusals = [
-        ...wrongReferences.map(([ref, message]) => [list(ref), message] as const),
-        ...pages.map(([request, message]) => [list(domain, request), message] as const),
-      ];
-      for (const [request, message] of refusals)
-        expect((await w.runWith(w.accountEnvironment, Effect.flip(request))).message).toContain(
-          message,
-        );
+      for (const [ref, message] of wrongReferences)
+        expect(await refusal(w, list(ref))).toContain(message);
+      expect(await refusal(w, list(elsewhere))).toContain("not in the account of the caller");
+      for (const [request, message] of pages)
+        expect(await refusal(w, list(domain, request))).toContain(message);
       expect(w.count("DescribeDomainRecords")).toBe(0);
     }),
   );
@@ -378,14 +464,11 @@ describe("AddDomainRecord", () => {
         [{ ...www, type: "MX", priority: 0 }, "from 1 to 50"],
         [{ ...www, type: "MX", priority: 51 }, "from 1 to 50"],
       ];
-      const refusals = [
-        ...wrongReferences.map(([ref, message]) => [add(ref, www), message] as const),
-        ...records.map(([record, message]) => [add(domain, record), message] as const),
-      ];
-      for (const [request, message] of refusals)
-        expect((await w.runWith(w.accountEnvironment, Effect.flip(request))).message).toContain(
-          message,
-        );
+      for (const [ref, message] of wrongReferences)
+        expect(await refusal(w, add(ref, www))).toContain(message);
+      expect(await refusal(w, add(elsewhere, www))).toContain("not in the account of the caller");
+      for (const [record, message] of records)
+        expect(await refusal(w, add(domain, record))).toContain(message);
       expect(w.count("AddDomainRecord")).toBe(0);
     }),
   );

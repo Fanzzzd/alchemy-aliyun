@@ -468,21 +468,70 @@ const mutations: Record<
       [
         {
           path: "src/DNS/api.ts",
-          from: "normalize(String(domain.domainName))",
-          to: 'normalize(String(domain.domainName && "*"))',
+          from: '"domain/" + name)',
+          to: '"domain/*")',
         },
       ],
       [
-        'Aliyun.DNS.DescribeDomainRecords asks for alidns:DescribeDomainRecords on "acs:alidns::*:domain/*"',
-        'Aliyun.DNS.AddDomainRecord asks for alidns:AddDomainRecord on "acs:alidns::*:domain/*"',
+        'Aliyun.DNS.DescribeDomainRecords asks for alidns:DescribeDomainRecords on "acs:alidns::9876543210:domain/*"',
+        'Aliyun.DNS.AddDomainRecord asks for alidns:AddDomainRecord on "acs:alidns::1234567890:domain/*" for a target with its resource name',
       ],
     ],
     [
-      "a domain in any account, although it says where it is",
-      [{ path: "src/DNS/api.ts", from: "domain.arn ?? alidnsArn(", to: "alidnsArn(" }],
+      "a domain in any account",
       [
-        'Aliyun.DNS.AddDomainRecord asks for alidns:AddDomainRecord on "acs:alidns::*:domain/audit-target" for a target with its resource name',
+        {
+          path: "src/DNS/api.ts",
+          from: "Output.map(deployAccount, arnIn)",
+          to: 'arnIn("*")',
+        },
       ],
+      [
+        'Aliyun.DNS.DescribeDomainRecords asks for alidns:DescribeDomainRecords on "acs:alidns::*:domain/audit-target.example"',
+        'Aliyun.DNS.AddDomainRecord asks for alidns:AddDomainRecord on "acs:alidns::*:domain/audit-target.example"',
+      ],
+    ],
+    [
+      "a domain in another account than it says",
+      [
+        {
+          path: "src/DNS/api.ts",
+          from: "accountId === undefined ? Output.map(deployAccount, arnIn) : arnIn(accountId)",
+          to: "Output.map(deployAccount, arnIn)",
+        },
+      ],
+      [
+        'Aliyun.DNS.AddDomainRecord asks for alidns:AddDomainRecord on "acs:alidns::9876543210:domain/audit-target.example" for a target with its resource name',
+      ],
+    ],
+    [
+      "a domain by a name that is a wildcard",
+      [
+        {
+          path: "src/DNS/api.ts",
+          from: '!z.hostname().safeParse(name).success || !name.includes(".") || name.endsWith(".")',
+          to: "name.length > 253",
+        },
+      ],
+      ["DescribeDomainRecords", "AddDomainRecord"].flatMap((name) => [
+        `Aliyun.DNS.${name} takes {"domainName":"*"} and asks for ["acs:alidns::9876543210:domain/*"]`,
+        `Aliyun.DNS.${name} takes {"domainName":"*.example"} and asks for ["acs:alidns::9876543210:domain/*.example"]`,
+        `Aliyun.DNS.${name} takes {"domainName":""} and asks for ["acs:alidns::9876543210:domain/"]`,
+      ]),
+    ],
+    [
+      "a domain by an arn that nobody checked",
+      [
+        {
+          path: "src/DNS/api.ts",
+          from: "const { name, accountId } = parseReference(domain);\n",
+          to: "if (domain.arn) return domain.arn;\n  const { name, accountId } = parseReference(domain);\n",
+        },
+      ],
+      ["*", "acs:alidns::1234567890:domain/*", "acs:alidns::*:domain/audit-target.example"].map(
+        (arn) =>
+          `Aliyun.DNS.AddDomainRecord takes {"domainName":"audit-target.example","arn":"${arn}"} and asks for ["${arn}"]`,
+      ),
     ],
     [
       "a binding that may also delete what it adds",

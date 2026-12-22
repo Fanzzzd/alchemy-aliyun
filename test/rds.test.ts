@@ -170,15 +170,22 @@ it("creates missing accounts and databases on adoption and repairs an out-of-ban
         password: Redacted.make(randomUUID()),
       }).pipe(Effect.asVoid),
     );
+    const adopt = () =>
+      run(
+        Alchemist.plan({
+          stack: adopted,
+          stage: "test",
+          operation: "deploy",
+          adopt: true,
+        }).pipe(Effect.flatMap(Alchemist.apply)),
+      );
     const start = cloud.actions.length;
-    await run(
-      Alchemist.plan({
-        stack: adopted,
-        stage: "test",
-        operation: "deploy",
-        adopt: true,
-      }).pipe(Effect.flatMap(Alchemist.apply)),
-    );
+    // It only appears after the look for it, so nobody approved that.
+    const missing = { status: 404, code: "InvalidDBInstanceId.NotFound" };
+    cloud.faults.set("DescribeDBInstanceAttribute", [missing]);
+    await expect(adopt()).rejects.toThrow(/Deploy again to adopt the RDS instance/);
+    expect(cloud.actions.slice(start).filter((a) => !a.startsWith("Describe"))).toEqual([]);
+    await adopt();
     const actions = cloud.actions.slice(start);
     expect(actions).toEqual(expect.arrayContaining(["CreateAccount", "CreateDatabase"]));
     expect(actions).not.toContain("ResetAccountPassword");
