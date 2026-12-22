@@ -11,6 +11,11 @@ type Details = Failure & {
    * permission, or Function Compute cannot assume the role it was given.
    */
   reason?: "CallerDenied" | "RoleNotAssumable";
+  /**
+   * An earlier attempt of the same request got no clear answer. If the request
+   * changes something, it may have done so, although the last attempt was refused.
+   */
+  uncertain?: true;
 };
 /** The constructor of an error with this tag and these fields. */
 type Tagged<Tag extends string, Fields> = new (
@@ -36,18 +41,23 @@ export type AliyunError =
   | AliyunCredentialsError
   | AliyunValidationError
   | AliyunTimeoutError;
+const isAnswer = (error: unknown) =>
+  error instanceof AliyunApiError ||
+  error instanceof AliyunNotFoundError ||
+  error instanceof AliyunThrottledError ||
+  error instanceof AliyunConflictError;
 /**
  * Whether Alibaba Cloud refused a request, so that nothing changed. A timeout,
- * a lost connection or a server error leaves that open.
+ * a lost connection, a server error or an unreadable answer leaves that open,
+ * and so does a refusal that follows one of them.
  */
 export const isRejection = (error: unknown) =>
   error instanceof AliyunValidationError ||
-  ((error instanceof AliyunApiError ||
-    error instanceof AliyunNotFoundError ||
-    error instanceof AliyunThrottledError ||
-    error instanceof AliyunConflictError) &&
+  (isAnswer(error) &&
+    !error.uncertain &&
     error.status >= 400 &&
-    error.status < 500);
+    error.status < 500 &&
+    error.status !== 408);
 export const invalid = (message: string) => new AliyunValidationError({ message });
 /** Run a check that throws `AliyunValidationError` and fail with that error. */
 export const checked = <A>(check: () => A) =>
@@ -78,16 +88,41 @@ export function apiError(d: Details) {
   if (d.status === 429 || d.code.startsWith("Throttling")) return new AliyunThrottledError(d);
   return new AliyunApiError(d);
 }
+/**
+ * Repeat a request while `again` says so. The last failure is the result. When an
+ * attempt before it may have arrived, it says so in `uncertain`.
+ */
+export const retrying = <A, E, R>(
+  request: Effect.Effect<A, E, R>,
+  options: { schedule: Schedule.Schedule<unknown>; times: number; again: (error: E) => boolean },
+): Effect.Effect<A, E, R> =>
+  Effect.suspend(() => {
+    let uncertain = false;
+    return request.pipe(
+      Effect.tapError((e) =>
+        Effect.sync(() => {
+          uncertain ||= (isAnswer(e) || e instanceof AliyunTimeoutError) && !isRejection(e);
+        }),
+      ),
+      Effect.retry({ schedule: options.schedule, times: options.times, while: options.again }),
+      Effect.mapError((e) => {
+        if (!uncertain || !isRejection(e) || !isAnswer(e)) return e;
+        const { status, code, action, requestId, hostId, reason } = e;
+        const message = e.message + ". An earlier attempt got no clear answer";
+        const details = { status, code, action, message, requestId, hostId, reason };
+        // The same status and code make an error of the same class.
+        return apiError({ ...details, uncertain }) as E;
+      }),
+    );
+  });
 export const retryTransient = <A, E, R>(effect: Effect.Effect<A, E, R>, idempotent = false) =>
-  effect.pipe(
-    Effect.retry({
-      schedule: Schedule.exponential("200 millis").pipe(Schedule.jittered),
-      times: 4,
-      while: (e) =>
-        (e instanceof AliyunApiError || e instanceof AliyunThrottledError) &&
-        transient(e, idempotent),
-    }),
-  );
+  retrying(effect, {
+    schedule: Schedule.exponential("200 millis").pipe(Schedule.jittered),
+    times: 4,
+    again: (e) =>
+      (e instanceof AliyunApiError || e instanceof AliyunThrottledError) &&
+      transient(e, idempotent),
+  });
 export const poll = <A, E, R>(
   action: string,
   read: Effect.Effect<A, E, R>,

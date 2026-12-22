@@ -147,7 +147,22 @@ export function makeClient(http: Http.HttpClient, c: Credentials, region: string
       json?: unknown;
     },
   ) {
-    return signed(service, action, options).pipe(Effect.flatMap((res) => decode(schema, res.text)));
+    return signed(service, action, options).pipe(
+      Effect.flatMap((res) =>
+        decode(schema, res.text).pipe(
+          // The operation went through, so this is no refusal.
+          Effect.mapError(({ message }) =>
+            apiError({
+              action,
+              status: res.status,
+              code: "MalformedResponse",
+              message: `${action}: ${message}`,
+              requestId: res.headers["x-acs-request-id"],
+            }),
+          ),
+        ),
+      ),
+    );
   }
   function signed(
     service: Service,

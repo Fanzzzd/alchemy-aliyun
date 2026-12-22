@@ -209,6 +209,33 @@ const mutations: Record<
       ],
     ],
     [
+      "a wildcard for a call with nothing but the bucket",
+      [wideWhen("arguments.length === 1")],
+      [
+        'Aliyun.OSS.GetObject asks for the action "oss:*" without options',
+        'Aliyun.OSS.PutObject asks for the action "oss:*" without options',
+      ],
+    ],
+    [
+      "a wildcard for a copy with nothing but the two buckets",
+      [
+        {
+          path: COPY,
+          from: "policyStatements: [",
+          to: `policyStatements: [
+            ...(arguments.length === 2
+              ? grantsOn(source, [{ action: ["oss", "*"].join(":"), on: "objects" }])
+              : []),`,
+        },
+      ],
+      ['Aliyun.OSS.CopyObject asks for the action "oss:*" without options'],
+    ],
+    [
+      "a wildcard for undefined in the place of the options",
+      [wideWhen("arguments.length === 2 && arguments[1] === undefined")],
+      ['Aliyun.OSS.GetObject asks for the action "oss:*" with undefined as its options'],
+    ],
+    [
       "options that count as on when they are text",
       [{ path: BINDING, from: "choices[name as Option] === true", to: "choices[name as Option]" }],
       [
@@ -383,6 +410,23 @@ export const Hidden = declare<Resource<"Aliyun.FC.Hidden", {}, {}>>("Aliyun.FC.H
       [
         "Aliyun.OSS.HeadObject in cn-hongkong sends GetObject GET /a%20folder/one%2Btwo.txt, documented as HeadObject HEAD /",
         "Aliyun.OSS.BucketObject in cn-hongkong does not send HeadObject HEAD /a%20folder/one.txt",
+      ],
+    ],
+    [
+      "a byte order mark in the empty body of a GET",
+      [
+        {
+          path: CLIENT,
+          from: "        body === undefined\n          ? req",
+          to: `        body === undefined
+          ? action === "OSS GET"
+            ? Request.bodyUint8Array(req, new Uint8Array([0xef, 0xbb, 0xbf]))
+            : req`,
+        },
+      ],
+      [
+        'Aliyun.OSS.GetObject in cn-hongkong sends the body 3 bytes "\\xef\\xbb\\xbf", documented as 0 bytes ""',
+        'Aliyun.OSS.ListObjectsV2 in ap-southeast-1 sends the body 3 bytes "\\xef\\xbb\\xbf"',
       ],
     ],
     [

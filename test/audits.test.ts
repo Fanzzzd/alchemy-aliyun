@@ -3,6 +3,9 @@ import * as protocol from "../scripts/audit-protocol.mjs";
 import * as services from "../scripts/audit-services.mjs";
 import { activeTests } from "../scripts/lib/syntax.mjs";
 
+const DELETE_BODY =
+  "<Delete><Quiet>false</Quiet><Object><Key>one</Key></Object><Object><Key>two</Key></Object></Delete>";
+type Case = import("../scripts/lib/bindings.mjs").Case;
 type Services = Parameters<typeof services.auditServices>[0];
 type Protocol = Parameters<typeof protocol.auditProtocol>[0];
 /** Change one file. The text must be there, or the test would prove nothing. */
@@ -162,23 +165,32 @@ describe("audit:services", () => {
     const evaluated = evaluatedAs("Aliyun.FC.InvokeFunction", statement);
     expect(audit({ evaluated })).toContainEqual(expect.stringMatching(problem));
   });
-  it("evaluates every binding with its options missing, undefined, false, true and text", () => {
-    const optionsOf = (id: string) => {
+  it("calls every binding with only its targets, and with every value of its options", () => {
+    const callsOf = (id: string) => {
       const cases = repository.evaluated[id];
-      return typeof cases === "string" ? cases : cases.map((c) => c.options);
+      if (typeof cases === "string") throw Error(cases);
+      return cases.map((call) => omit<unknown>({ ...call }, "statements"));
     };
-    expect(optionsOf("Aliyun.OSS.DeleteObject")).toEqual([
-      {},
-      { versioned: undefined },
-      { versioned: false },
-      { versioned: true },
-      { versioned: "false" },
-      undefined,
+    const [omitted, none] = [1, 2].map((targets) => [
+      { count: targets, omitted: true },
+      { count: targets + 1 },
     ]);
-    const both = optionsOf("Aliyun.OSS.GetObject");
-    expect(both).toHaveLength(5 * 5 + 1);
-    expect(both).toContainEqual({ versioned: false, includeListObjects: true });
-    expect(optionsOf("Aliyun.OSS.PutObject")).toEqual([{}]);
+    const versioned = (count: number) => [
+      { count, options: {} },
+      { count, options: { versioned: undefined } },
+      { count, options: { versioned: false } },
+      { count, options: { versioned: true } },
+      { count, options: { versioned: "false" } },
+    ];
+    expect(callsOf("Aliyun.OSS.DeleteObject")).toStrictEqual([...versioned(2), ...omitted]);
+    expect(callsOf("Aliyun.OSS.CopyObject")).toStrictEqual([...versioned(3), ...none]);
+    expect(callsOf("Aliyun.OSS.PutObject")).toStrictEqual([{ count: 2, options: {} }, ...omitted]);
+    const both = callsOf("Aliyun.OSS.GetObject");
+    expect(both).toHaveLength(5 * 5 + 2);
+    expect(both).toContainEqual({
+      count: 2,
+      options: { versioned: false, includeListObjects: true },
+    });
   });
   it("refuses an option that does something without being true", () => {
     const { evaluated } = repository;
@@ -187,17 +199,20 @@ describe("audit:services", () => {
     if (typeof cases === "string") throw Error(cases);
     const on = cases.find((c) => c.options?.versioned === true)?.statements ?? [];
     const problem = `${id} does not treat an option like a missing one when it is not true,`;
-    const auditWith = (changed: (options?: object) => boolean) =>
+    const auditWith = (changed: (call: Case) => unknown) =>
       audit({
         evaluated: {
           ...evaluated,
-          [id]: cases.map((c) => (changed(c.options) ? { ...c, statements: on } : c)),
+          [id]: cases.map((c) => (changed(c) ? { ...c, statements: on } : c)),
         },
       });
-    expect(auditWith((o) => o !== undefined && Object.values(o).includes(false))).toEqual([
+    expect(auditWith((c) => c.options?.versioned === false)).toEqual([
       problem + " with versioned: false",
     ]);
-    expect(auditWith((o) => o === undefined)).toEqual([problem + " without options"]);
+    expect(auditWith((c) => c.omitted)).toEqual([problem + " without options"]);
+    expect(auditWith((c) => !c.omitted && !c.options)).toEqual([
+      problem + " with undefined as its options",
+    ]);
   });
   it("refuses a grant in the source that no option asks for", () => {
     const { evaluated } = repository;
@@ -428,11 +443,30 @@ describe("audit:protocol", () => {
       () => ({ host: "audit-bucket.oss-cn-hongkong.aliyuncs.com" }),
       "to the bucket audit-bucket, documented as audit-copy",
     ],
-    ["Aliyun.OSS.PutObject", () => ({ body: new Uint8Array() }), "the body , documented as text"],
+    [
+      "Aliyun.OSS.PutObject",
+      () => ({ body: new Uint8Array() }),
+      'the body 0 bytes "", documented as 4 bytes "text"',
+    ],
     [
       "ram GetRole",
       (r) => ({ headers: { ...r.headers, "x-acs-action": "GetUser" } }),
       "GetUser POST /?Format=JSON, documented as GetRole POST /?Format=JSON",
+    ],
+    [
+      "Aliyun.OSS.GetObject",
+      () => ({ body: new Uint8Array([0xef, 0xbb, 0xbf]) }),
+      'the body 3 bytes "\\xef\\xbb\\xbf", documented as 0 bytes ""',
+    ],
+    [
+      "Aliyun.OSS.DeleteObjects",
+      (r) => ({ body: new Uint8Array([0xef, 0xbb, 0xbf, ...r.body]) }),
+      `the body ${DELETE_BODY.length + 3} bytes "\\xef\\xbb\\xbf${DELETE_BODY}", documented as ${DELETE_BODY.length} bytes "${DELETE_BODY}"`,
+    ],
+    [
+      "Aliyun.OSS.PutObject",
+      (r) => ({ body: new Uint8Array([...r.body, 0xff]) }),
+      'the body 5 bytes "text\\xff", documented as 4 bytes "text"',
     ],
   ])("wants the documented request of %s", (from, alter, problem) => {
     expect(audit({ captured: resend(from, alter) })).toContain(

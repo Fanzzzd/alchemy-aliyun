@@ -71,6 +71,8 @@ export interface Refusal {
   code: string;
   message?: string;
   detail?: Record<string, string>;
+  /** The request takes effect all the same, as when a gateway gives up on the answer. */
+  applied?: true;
 }
 
 export async function mockAlibabaCloud() {
@@ -85,7 +87,7 @@ export async function mockAlibabaCloud() {
   const faults = new Map<
     string,
     // `undefined` lets one call through.
-    (number | Refusal | "disconnect" | "stall" | "lostRelease" | undefined)[]
+    (number | Refusal | "disconnect" | "garbled" | "stall" | "lostRelease" | undefined)[]
   >();
   const stalled = Promise.withResolvers<void>();
   const objectActions: string[] = [];
@@ -832,8 +834,20 @@ export async function mockAlibabaCloud() {
         req.socket.destroy();
         return;
       }
-      if (typeof fault === "object")
-        return fail(res, fault.status, fault.code, fault.message, fault.detail);
+      const answer = () =>
+        typeof fault === "object"
+          ? fail(res, fault.status, fault.code, fault.message, fault.detail)
+          : res.end("<html>");
+      if (fault === "garbled" || (typeof fault === "object" && fault.applied)) {
+        // Handle the request, and put this in the place of its answer.
+        const end = () => {
+          Reflect.deleteProperty(res, "end");
+          Reflect.deleteProperty(res, "writeHead");
+          answer();
+          return res;
+        };
+        Object.assign(res, { end, writeHead: () => res });
+      } else if (typeof fault === "object") return answer();
       if (typeof fault === "number")
         return fail(
           res,

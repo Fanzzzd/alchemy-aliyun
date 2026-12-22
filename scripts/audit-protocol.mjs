@@ -188,9 +188,8 @@ function written(request) {
   } catch {
     operation = "Unknown";
   }
-  const query = search
-    .split("&")
-    .filter((parameter) => parameter && !SIGNATURE.test(parameter))
+  const query = (search ? search.split("&") : [])
+    .filter((parameter) => !SIGNATURE.test(parameter))
     .toSorted()
     .join("&");
   return `${operation} ${method} ${path}${query && "?" + query}`;
@@ -202,6 +201,11 @@ const meaningOf = (headers) =>
       .filter(([name, value]) => value !== undefined && !TRANSPORT.test(name))
       .toSorted(([a], [b]) => (a < b ? -1 : 1)),
   );
+/** Bytes in a form that shows every one of them. */
+const shown = (bytes) =>
+  `${bytes.length} bytes "${Buffer.from(bytes)
+    .toString("latin1")
+    .replaceAll(/[^ !#-[\]-~]/g, (c) => "\\x" + c.charCodeAt(0).toString(16).padStart(2, "0"))}"`;
 /** How the requests of one scenario differ from the one that is expected. */
 function callProblems(where, requests, { sends, bucket = BUCKET, headers = {}, body = "" }) {
   const problems = [];
@@ -214,7 +218,9 @@ function callProblems(where, requests, { sends, bucket = BUCKET, headers = {}, b
     expect("", written(request), sends);
     if (!request.headers["x-acs-action"]) expect("to the bucket ", bucketOf(request), bucket);
     expect("the headers ", meaningOf(request.headers), meaningOf(headers));
-    expect("the body ", new TextDecoder().decode(request.body), body);
+    // As bytes, since decoding would drop a byte order mark and repair invalid text.
+    const expected = Buffer.from(body, "utf8");
+    if (!expected.equals(request.body)) expect("the body ", shown(request.body), shown(expected));
   }
   return problems;
 }

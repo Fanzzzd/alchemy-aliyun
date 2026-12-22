@@ -124,17 +124,24 @@ const get = Effect.fn(function* (c: Client, name: string) {
     codeChecksum: row.codeChecksum ?? "",
   };
 });
-/** The role the function runs as now. */
-const liveRole = (c: Client, name: string) =>
+/** Whether Function Compute is still applying a create or an update. */
+const isUpdating = (fn: { state?: string | null; lastUpdateStatus?: string | null }) =>
+  fn.state === "Pending" || fn.lastUpdateStatus === "InProgress";
+/** The role the function runs as now, and whether that may be about to change. */
+const liveFunction = (c: Client, name: string) =>
   optional(
     c.fc(
       "GetFunction",
       "GET",
       path + "/" + name,
       undefined,
-      z.object({ role: z.string().nullish() }),
+      z.object({
+        role: z.string().nullish(),
+        state: z.string().nullish(),
+        lastUpdateStatus: z.string().nullish(),
+      }),
     ),
-  ).pipe(Effect.map((row) => row?.role ?? undefined));
+  ).pipe(Effect.map((row) => row && { role: row.role, updating: isUpdating(row) }));
 /**
  * Whether Function Compute cannot use the role yet. A new role takes a moment to
  * reach it. A caller without permission does not get it by waiting, so that
@@ -295,7 +302,7 @@ export const functionProvider = provider(Function, (client) => ({
         const result = yield* poll(
           "FC function deployment",
           get(c, name),
-          (r) => !!r && r.state !== "Pending" && r.lastUpdateStatus !== "InProgress",
+          (r) => !!r && !isUpdating(r),
         );
         if (!result || result.state === "Failed" || result.lastUpdateStatus === "Failed")
           return yield* invalid("FC function deployment failed");
@@ -309,7 +316,7 @@ export const functionProvider = provider(Function, (client) => ({
             write,
             settle,
             exists: live !== undefined,
-            liveRole: liveRole(c, name),
+            live: liveFunction(c, name),
           })
         : Effect.andThen(write, settle);
       // The function no longer uses the old role or policy.

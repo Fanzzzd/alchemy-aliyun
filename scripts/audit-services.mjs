@@ -7,9 +7,10 @@
 // - every binding has an `<Name>Http` layer;
 // - an active test with an `expect` uses every resource and every binding, and
 //   the one of a binding is in its `describe("<Name>")` block;
-// - every binding is run without options, with none set and with every combination
-//   of options that are missing, undefined, false, true or text. It may only ask for
-//   named actions on the one target it is bound to, and only `true` turns an option on;
+// - every binding is run with its targets as the only arguments, with `undefined` for
+//   its options, and with every combination of options that are missing, undefined,
+//   false, true or text. It may only ask for named actions on the one target it is
+//   bound to, and only `true` turns an option on;
 // - every grant in src/ is written out. An action that is not a plain literal, or
 //   a list of grants this audit cannot read, is a problem. So is a grant in the
 //   source that no combination of options asks for, or one that only shows up
@@ -160,9 +161,10 @@ function grantsIn(path, text) {
   return { problems, actions };
 }
 
-/** How a binding was called, for a message. @param {Record<string, unknown> | undefined} options */
-const withOptions = (options) => {
-  if (!options) return " without options";
+/** How a binding was called, for a message. @param {import("./lib/bindings.mjs").Case} call */
+const howCalled = ({ options, omitted }) => {
+  if (omitted) return " without options";
+  if (!options) return " with undefined as its options";
   const set = Object.entries(options).map(([name, value]) => `${name}: ${JSON.stringify(value)}`);
   return set.length ? ` with ${set.join(" and ")}` : "";
 };
@@ -186,9 +188,10 @@ function evaluationProblems({ id, path }, cases, actions) {
         : [],
     ),
   );
-  for (const { options, statements } of cases) {
+  for (const call of cases) {
+    const { options, statements } = call;
     const refuse = (problem) => {
-      if (!found.has(problem)) found.set(problem, withOptions(options));
+      if (!found.has(problem)) found.set(problem, howCalled(call));
     };
     if (expected.get(enabledIn(options)) !== JSON.stringify(statements))
       refuse(`${id} does not treat an option like a missing one when it is not true,`);
@@ -379,6 +382,6 @@ await main(import.meta, "audit-services", async () => {
   const cases = Object.values(repository.evaluated).flat().length;
   return {
     problems,
-    summary: `${resources} resources and ${bindings} bindings are complete. The bindings ask for what they say in all ${cases} combinations of options.`,
+    summary: `${resources} resources and ${bindings} bindings are complete. The bindings ask for what they say in all ${cases} ways to call them.`,
   };
 });

@@ -24,6 +24,13 @@ export interface FunctionPermissions extends BoundPolicy {
   managedRole: boolean;
 }
 
+/** What tells which permissions a function needs. */
+export interface LiveFunction {
+  role?: string | null;
+  /** Whether Function Compute is still applying a change. */
+  updating: boolean;
+}
+
 const putManagedRole = (c: Client, roleName: string) =>
   putRole(c, {
     roleName,
@@ -69,10 +76,11 @@ export const removePermissions = Effect.fn(function* (
  * function may run with them. How to tell depends on the role:
  *
  * - a function that did not have the role before runs with the new permissions
- *   exactly when it has the role now;
+ *   when it has the role now, or when an update that nobody refused is under way;
  * - a function that had the role all along looks the same either way, so only
- *   the failure decides. A request that was refused, or never sent, changed
- *   nothing, and the policy goes back to what it was, or away if it is new.
+ *   the failure decides. A request that was refused at every attempt, or never
+ *   sent, changed nothing, and the policy goes back to what it was, or away if it
+ *   is new. Otherwise the role keeps both until the next deployment.
  */
 export const withPermissions = Effect.fn(function* <A, R>(
   c: Client,
@@ -86,15 +94,14 @@ export const withPermissions = Effect.fn(function* <A, R>(
     settle: Effect.Effect<A, AliyunError, R>;
     /** Whether `write` changes a function that is there already. */
     exists: boolean;
-    /** ARN of the role the live function has, if any. */
-    liveRole: Effect.Effect<string | undefined, AliyunError, R>;
+    /** The function as it is now, if there is one. */
+    live: Effect.Effect<LiveFunction | undefined, AliyunError, R>;
   },
 ) {
-  const { next, previous, statements, write, settle, exists, liveRole } = options;
-  const hasRole = liveRole.pipe(
-    Effect.map((arn) => arn?.toLowerCase() === next.roleArn.toLowerCase()),
-  );
-  const hadRole = previous?.policyName === next.policyName || (exists && (yield* hasRole));
+  const { next, previous, statements, write, settle, exists, live } = options;
+  const hasRole = (fn: LiveFunction | undefined) =>
+    fn?.role?.toLowerCase() === next.roleArn.toLowerCase();
+  const hadRole = previous?.policyName === next.policyName || (exists && hasRole(yield* live));
   const before = yield* readBound(c, next);
 
   const takeBack = (mayHaveArrived: boolean) =>
@@ -103,7 +110,11 @@ export const withPermissions = Effect.fn(function* <A, R>(
       Effect.gen(function* () {
         if (hadRole) {
           if (!mayHaveArrived) yield* restoreBound(c, next, before);
-        } else if (!(yield* hasRole)) yield* removePermissions(c, next, previous?.roleName);
+          return;
+        }
+        const now = yield* live;
+        if (hasRole(now) || (mayHaveArrived && now?.updating)) return;
+        yield* removePermissions(c, next, previous?.roleName);
       }),
     );
   const old = (hadRole && before?.statements) || [];

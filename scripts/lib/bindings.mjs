@@ -17,9 +17,10 @@ const RESOURCE_MARKS = new Set(["Type", "LogicalId", "FQN"]);
 
 /** @typedef {Record<string, unknown>} Options */
 /**
- * One way to call a binding, and what it then asks for. Without `options` the
- * whole argument was left out.
- * @typedef {{ options?: Options, statements: any[] }} Case
+ * One way to call a binding, and what it then asks for. `count` is the number of
+ * arguments. A call with only the targets has `omitted`, and one that has
+ * `undefined` in the place of its options has no `options`.
+ * @typedef {{ options?: Options, omitted?: true, count: number, statements: any[] }} Case
  */
 
 /** Every way to set `names`, or not to. @param {string[]} names @returns {Options[]} */
@@ -64,10 +65,10 @@ function argument(options) {
 const isTarget = ({ read }) => [...read].some((name) => name.endsWith("Name"));
 
 /**
- * Bind to a function that runs as a RAM role.
+ * Bind to a function that runs as a RAM role, with exactly the arguments in `given`.
  * @param {any} binding The binding, as the package exports it.
  * @param {any} layer Its implementation.
- * @param {(Options | undefined)[]} given The options at each place an argument can have.
+ * @param {(Options | undefined)[]} given What each argument holds, besides the name of a target.
  */
 async function bindOnce(binding, layer, given) {
   const statements = [];
@@ -88,37 +89,47 @@ async function bindOnce(binding, layer, given) {
   return { statements, args };
 }
 /**
- * What a binding asks for in every combination of its options, and without any.
- * An option is whatever the binding reads from an argument that names no target.
+ * What a binding asks for in every combination of its options, with `undefined`
+ * in their place, and with the targets as its only arguments. An option is
+ * whatever the binding reads from an argument that names no target.
  * @param {any} binding
  * @param {any} layer
  * @returns {Promise<Case[]>}
  */
 export async function evaluateBinding(binding, layer) {
   // More arguments than any binding takes. Those it ignores are never read.
-  const places = Array.from({ length: 6 }, () => ({}));
-  const { args } = await bindOnce(binding, layer, places);
-  const takesOptions = args.map((a) => a.read.size > 0 && !isTarget(a));
+  const { args } = await bindOnce(
+    binding,
+    layer,
+    Array.from({ length: 6 }, () => ({})),
+  );
+  const targets = args.filter(isTarget).length;
+  const after = args.slice(targets + 1);
+  if (!targets || !args.slice(0, targets).every(isTarget) || after.some((a) => a.read.size > 0))
+    throw Error("it takes other arguments than its targets and then its options");
+
+  /** @param {...(Options | undefined)} rest What follows the targets. */
+  const call = async (...rest) => {
+    const given = [...Array.from({ length: targets }, () => ({})), ...rest];
+    const { statements, args: used } = await bindOnce(binding, layer, given);
+    return { count: given.length, statements, read: used[targets]?.read ?? [] };
+  };
   let known = [];
   for (;;) {
     const cases = [];
     const seen = new Set(known);
     for (const options of combinations(known)) {
-      const result = await bindOnce(
-        binding,
-        layer,
-        places.map((none, i) => (takesOptions[i] ? options : none)),
-      );
-      cases.push({ options, statements: result.statements });
-      for (const a of result.args) if (!isTarget(a)) for (const name of a.read) seen.add(name);
+      const { read, ...result } = await call(options);
+      cases.push({ options, ...result });
+      for (const name of read) seen.add(name);
     }
     // One option may make a binding read another one.
     if (seen.size > known.length) {
       known = [...seen];
       continue;
     }
-    if (!known.length) return cases;
-    const left = places.map((none, i) => (takesOptions[i] ? undefined : none));
-    return [...cases, { statements: (await bindOnce(binding, layer, left)).statements }];
+    const { read: _, ...omitted } = await call();
+    const { read: __, ...none } = await call(undefined);
+    return [...cases, { omitted: true, ...omitted }, none];
   }
 }

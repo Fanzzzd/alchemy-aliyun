@@ -333,3 +333,123 @@ describe("a function that gets its first binding on a role it already has", () =
     }),
   );
 });
+
+describe("an update that is refused after an attempt without a clear answer", () => {
+  const conflict = { status: 409, code: "ResourceConflict" };
+  const broken = { status: 500, code: "InternalServerError" };
+  /** Deploy an app, change it, and let the update fail like this. */
+  const failUpdate = async (
+    w: World,
+    faults: World["cloud"]["faults"] extends Map<string, infer F> ? F : never,
+    change: Partial<ReturnType<typeof appWith>["current"]>,
+    role?: "blue",
+  ) => {
+    const app = appWith();
+    app.current.role = role;
+    await w.deploy(app.stack);
+    const old = permissions(w);
+    Object.assign(app.current, change);
+    w.cloud.faults.set("UpdateFunction", [...faults]);
+    const since = w.cloud.actions.length;
+    const error = await w.deploy(app.stack).then(() => "deployed", String);
+    const updates = changes(w, since).filter((a) => a === "UpdateFunction").length;
+    return { ...app, old, error, updates };
+  };
+  it.each<[string, Parameters<typeof failUpdate>[1], RegExp]>([
+    ["500, then 409", [broken, conflict], /409, ResourceConflict/],
+    ["500 that took effect, then 409", [{ ...broken, applied: true }, conflict], /409/],
+    ["500, 429, then 409", [broken, 429, conflict], /409, ResourceConflict/],
+    ["a lost connection, then 400", ["disconnect", refused], /400, InvalidArgument/],
+    ["503, then 404", [503, { status: 404, code: "FunctionNotFound" }], /404/],
+  ])("keeps both sets of permissions after %s", (_, faults, message) =>
+    inCloud(async (w) => {
+      const { stack, error, updates } = await failUpdate(w, faults, { bound: ["write"] });
+      expect(error).toMatch(message);
+      expect(error).toMatch(/An earlier attempt got no clear answer/);
+      expect(updates).toBe(faults.length);
+      expect(actionsOf(w)).toEqual(["oss:GetObject", "oss:PutObject"]);
+      // The next deployment settles it.
+      await w.deploy(stack);
+      expect(actionsOf(w)).toEqual(["oss:PutObject"]);
+      await w.destroy(stack);
+      expect(permissions(w)).toEqual({ roles: {}, policies: {} });
+    })(),
+  );
+  it(
+    "keeps the first policy of a role that the function already has",
+    inCloud(async (w) => {
+      const { current, stack } = appWith();
+      Object.assign(current, { role: "blue", bound: [] });
+      await w.deploy(stack);
+      current.bound = ["read"];
+      w.cloud.faults.set("UpdateFunction", [{ ...broken, applied: true }, conflict]);
+      await expect(w.deploy(stack)).rejects.toThrow(/409/);
+      expect(actionsOf(w)).toEqual(["oss:GetObject"]);
+    }),
+  );
+  it.each<[string, Parameters<typeof failUpdate>[1], RegExp]>([
+    [
+      "an answer that cannot be read",
+      ["garbled"],
+      /UpdateFunction: Malformed Aliyun JSON response/,
+    ],
+    ["a 408 from a gateway", [{ status: 408, code: "RequestTimeout" }], /408, RequestTimeout/],
+  ])("keeps both sets after %s", (_, faults, message) =>
+    inCloud(async (w) => {
+      const { error } = await failUpdate(w, faults, { bound: ["write"] });
+      expect(error).toMatch(message);
+      expect(actionsOf(w)).toEqual(["oss:GetObject", "oss:PutObject"]);
+    })(),
+  );
+  it(
+    "remembers the attempt while it waits for a role to arrive",
+    inCloud(async (w) => {
+      const pending = { status: 403, code: "AccessDenied" };
+      const faults = [broken, pending, pending, conflict];
+      const { error, updates } = await failUpdate(w, faults, { role: "green" }, "blue");
+      expect(updates).toBe(4);
+      expect(error.match(/An earlier attempt got no clear answer/g)).toHaveLength(1);
+      expect(error).toMatch(/409, ResourceConflict/);
+    }),
+  );
+  it.each<[string, Parameters<typeof failUpdate>[1]]>([
+    ["409", [conflict]],
+    ["429, then 409", [429, conflict]],
+  ])("goes back to the old permissions after %s alone", (_, faults) =>
+    inCloud(async (w) => {
+      const { old, error } = await failUpdate(w, faults, { bound: ["write"] });
+      expect(error).toMatch(/409, ResourceConflict\)$/);
+      expect(permissions(w)).toEqual(old);
+    })(),
+  );
+  it(
+    "does not count a broken answer to another request",
+    inCloud(async (w) => {
+      const { current, stack } = appWith();
+      await w.deploy(stack);
+      const old = permissions(w);
+      current.bound = ["write"];
+      w.cloud.faults.set("GetPolicy", [broken]);
+      w.cloud.faults.set("UpdateFunction", [conflict]);
+      await expect(w.deploy(stack)).rejects.toThrow(/409/);
+      expect(permissions(w)).toEqual(old);
+    }),
+  );
+  it.each<[string, string | null, number]>([
+    ["keeps the permissions of the new role while an update is under way", "InProgress", 1],
+    ["takes them back once the function has settled on the old role", null, 0],
+  ])("%s", (_, lastUpdateStatus, kept) =>
+    inCloud(async (w) => {
+      const { current, stack } = appWith();
+      current.role = "blue";
+      await w.deploy(stack);
+      Object.assign(w.cloud.fc.get("/2023-03-30/functions/app") ?? {}, { lastUpdateStatus });
+      current.role = "green";
+      w.cloud.faults.set("UpdateFunction", [broken, conflict]);
+      await expect(w.deploy(stack)).rejects.toThrow(/409/);
+      const { roles } = permissions(w);
+      expect(roles.blue).toHaveLength(1);
+      expect(roles.green).toHaveLength(kept);
+    })(),
+  );
+});

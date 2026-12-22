@@ -1,5 +1,11 @@
 import { Context, type Duration, Effect, Schedule } from "effect";
-import { AliyunNotFoundError, AliyunValidationError, invalid, type AliyunError } from "./Errors.js";
+import {
+  AliyunNotFoundError,
+  AliyunValidationError,
+  invalid,
+  retrying,
+  type AliyunError,
+} from "./Errors.js";
 
 export interface PropagationPolicy {
   /** Wait before the first retry. Every later wait is twice as long. */
@@ -35,7 +41,7 @@ export const whilePropagating = <A, E, R>(
   request: Effect.Effect<A, E, R>,
   pending: (error: E) => boolean,
 ): Effect.Effect<A, E, R> =>
-  Effect.retry(request, { schedule: Schedule.exponential(interval), times, while: pending });
+  retrying(request, { schedule: Schedule.exponential(interval), times, again: pending });
 
 /** Whether RAM does not know a role, user, group or policy, as opposed to a link between two of them. */
 export const isUnknownEntity = (error: unknown) =>
