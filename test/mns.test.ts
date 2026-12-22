@@ -207,6 +207,7 @@ describe("Subscription", () => {
       for (const next of [
         { notifyContentFormat: "SIMPLIFIED" },
         { filterTag: "urgent" },
+        { filterTag: "urgent " },
         { endpoint: "http://example.com/hook" },
       ] as const) {
         change = next;
@@ -242,6 +243,42 @@ describe("Subscription", () => {
       expect(writes).toEqual(["Subscribe", "Unsubscribe", "Subscribe"]);
       expect([...w.cloud.services.subscriptions.keys()]).toEqual(["news/fan"]);
     })(),
+  );
+  it.each<[string, Change]>([
+    ["no", {}],
+    ["an undefined", { filterTag: undefined }],
+    ["an empty", { filterTag: "" }],
+  ])("is replaced by one that filters nothing for %s tag", (_, untagged) =>
+    inCloud(async (w) => {
+      const { subscriptions } = w.cloud.services;
+      await w.deploy(fanOut({ filterTag: "foo" }));
+      expect(subscriptions.get("news/fan").settings).toMatchObject({ FilterTag: "foo" });
+      w.cloud.actions.length = 0;
+      const { summary, outputs } = await w.deploy(fanOut(untagged));
+      expect(summary).toMatchObject({ replace: 1, noop: 2 });
+      expect(outputs).toMatchObject({ subscriptionName: "fan" });
+      expect(outputs).not.toHaveProperty("filterTag");
+      // MNS knows one subscription of a name, so the old one goes first.
+      const writes = w.cloud.actions.filter((action) => !action.startsWith("Get"));
+      expect(writes).toEqual(["Unsubscribe", "Subscribe"]);
+      expect([...subscriptions.keys()]).toEqual(["news/fan"]);
+      expect(subscriptions.get("news/fan").settings.FilterTag).toBeFalsy();
+      // Every way to say that there is no tag is the same.
+      for (const same of [{}, { filterTag: "" }, { filterTag: undefined }])
+        expect((await w.deploy(fanOut(same))).summary).toMatchObject({ noop: 3 });
+    })(),
+  );
+  it(
+    "gets another generated name when its tag goes",
+    inCloud(async (w) => {
+      const { subscriptions } = w.cloud.services;
+      const unnamed = { subscriptionName: undefined };
+      await w.deploy(fanOut({ ...unnamed, filterTag: "foo" }));
+      const [old] = subscriptions.keys();
+      expect((await w.deploy(fanOut(unnamed))).summary).toMatchObject({ replace: 1 });
+      expect([...subscriptions.keys()]).toEqual([expect.stringMatching(/^news\/world-fan-/)]);
+      expect(subscriptions.has(old)).toBe(false);
+    }),
   );
   /** Another way to deliver the same messages, which somebody else set up. */
   const others: [field: string, theirs: Change, ours?: Change][] = [

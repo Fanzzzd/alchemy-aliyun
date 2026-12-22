@@ -291,10 +291,16 @@ describe("a write whose answer is not clear", () => {
       expect(await failed({ status: 408, code: "RequestTimeout" })).toMatchObject({
         uncertain: true,
       });
+      for (const status of [408, 500, 503])
+        expect(await failed({ status, code: "Throttling" })).toMatchObject({
+          _tag: "AliyunThrottledError",
+          status,
+          uncertain: true,
+        });
       for (const status of [400, 403, 404, 409])
         expect(await failed({ status, code: "Refused" })).not.toHaveProperty("uncertain");
       // None of them was sent again.
-      expect(w.count(operation)).toBe(10);
+      expect(w.count(operation)).toBe(13);
     })(),
   );
   it.each(writes)("%s says so of an answer that makes no sense", (operation, call) =>
@@ -357,6 +363,9 @@ describe("a read", () => {
       w.cloud.faults.set(operation, ["disconnect", 503, { status: 500, code: "InternalError" }]);
       await withClient(w, (c) => call(c));
       expect(w.count(operation)).toBe(4);
+      w.cloud.faults.set(operation, [{ status: 503, code: "Throttling" }]);
+      await withClient(w, (c) => call(c));
+      expect(w.count(operation)).toBe(6);
     })(),
   );
 });

@@ -1,5 +1,5 @@
 import { unownedUnlessPrevious } from "alchemy/AdoptPolicy";
-import { isResolved } from "alchemy/Diff";
+import { isResolved, type Diff } from "alchemy/Diff";
 import type { Input } from "alchemy/Input";
 import { Resource } from "alchemy/Resource";
 import { Effect } from "effect";
@@ -26,7 +26,10 @@ export interface SubscriptionProps {
    * `http://`, or a mail or text message address. Changing it replaces the subscription.
    */
   endpoint: string;
-  /** Only pass on messages with this tag, of up to 16 characters. Changing it replaces the subscription. */
+  /**
+   * Only pass on messages with this tag, of up to 16 characters. Changing or removing it
+   * replaces the subscription. @default none, which passes on every message
+   */
   filterTag?: string;
   /** What to do when the endpoint does not take a message: three retries, or retries for a day. @default "BACKOFF_RETRY" */
   notifyStrategy?: z.infer<typeof strategies>;
@@ -82,12 +85,18 @@ const get = Effect.fn(function* (c: Client, topicName: string, subscriptionName:
     notifyContentFormat: NotifyContentFormat,
   };
 });
+/** The tag it filters by. An empty one is none. */
+const tagOf = (props: Input<SubscriptionProps>): unknown =>
+  Reflect.get(props, "filterTag") || undefined;
 /** Find what an existing subscription has otherwise, although MNS cannot change it. */
 const mismatch = (live: SubscriptionAttributes, news: Input<SubscriptionProps>) => {
+  const wanted: Record<"endpoint" | "filterTag" | "notifyContentFormat", unknown> = {
+    endpoint: Reflect.get(news, "endpoint"),
+    filterTag: tagOf(news),
+    notifyContentFormat: Reflect.get(news, "notifyContentFormat") ?? "XML",
+  };
   for (const key of ["endpoint", "filterTag", "notifyContentFormat"] as const) {
-    const given: unknown = Reflect.get(news, key);
-    const wanted = key === "notifyContentFormat" ? (given ?? "XML") : given;
-    if (isResolved(wanted) && wanted !== live[key])
+    if (isResolved(wanted[key]) && wanted[key] !== live[key])
       return invalid(
         `MNS subscription ${live.subscriptionName} of topic ${live.topicName} exists with another ${key}, which cannot change. Use another subscriptionName, or delete it first`,
       );
@@ -104,19 +113,22 @@ export const subscriptionProvider = provider(Subscription, (client) => ({
     "notifyContentFormat",
   ],
   diff: ({ olds, news, output }) =>
-    replacement<SubscriptionProps>(
-      { client, olds, news, output, identityDefaults: { notifyContentFormat: "XML" } },
-      ["topicName", "subscriptionName", "endpoint", "filterTag", "notifyContentFormat"],
-    ).pipe(
-      Effect.flatMap((diff) =>
-        makingRoom(diff, { client, olds, news, output }, ["topicName", "subscriptionName"]),
-      ),
-      Effect.flatMap((diff) => {
-        // The props of an adopted subscription are new, so nothing says that they changed.
-        const other = output && diff?.action !== "replace" ? mismatch(output, news) : undefined;
-        return other ? Effect.fail(other) : Effect.succeed(diff);
-      }),
-    ),
+    Effect.gen(function* () {
+      const change = { client, olds, news, output };
+      const changed = yield* replacement<SubscriptionProps>(
+        // Without a tag in its props a subscription has none, whatever the deployed one has.
+        { ...change, identityDefaults: { notifyContentFormat: "XML", filterTag: undefined } },
+        ["topicName", "subscriptionName", "endpoint", "filterTag", "notifyContentFormat"],
+      );
+      // A space makes another tag.
+      const tag = tagOf(news);
+      const retagged = isResolved(tag) && tag !== tagOf(olds);
+      const replaced = retagged ? ({ action: "replace" } satisfies Diff) : changed;
+      const diff = yield* makingRoom(replaced, change, ["topicName", "subscriptionName"]);
+      // The props of an adopted subscription are new, so nothing says that they changed.
+      const other = output && diff?.action !== "replace" ? mismatch(output, news) : undefined;
+      return other ? yield* other : diff;
+    }),
   read: ({ output, olds, previous }) =>
     Effect.gen(function* () {
       const { topicName, subscriptionName } = output ?? olds ?? {};
@@ -131,7 +143,8 @@ export const subscriptionProvider = provider(Subscription, (client) => ({
       const { topicName, notifyStrategy = "BACKOFF_RETRY", notifyContentFormat = "XML" } = news;
       const subscriptionName =
         output?.subscriptionName ?? (yield* physical(id, instanceId, news.subscriptionName));
-      if (news.filterTag !== undefined && !/^.{1,16}$/s.test(news.filterTag))
+      const filterTag = news.filterTag || undefined;
+      if (filterTag !== undefined && !/^.{1,16}$/s.test(filterTag))
         return yield* invalid("A filter tag has 1 to 16 characters");
       const path = pathOf(topicName, subscriptionName);
       // A create that failed halfway leaves a subscription that state does not know yet, and
@@ -149,7 +162,7 @@ export const subscriptionProvider = provider(Subscription, (client) => ({
               "Subscription",
               elements({
                 Endpoint: news.endpoint,
-                FilterTag: news.filterTag,
+                FilterTag: filterTag,
                 NotifyStrategy: notifyStrategy,
                 NotifyContentFormat: notifyContentFormat,
               }),

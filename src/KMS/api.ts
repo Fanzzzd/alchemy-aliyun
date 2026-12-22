@@ -27,13 +27,17 @@ export const pages = Effect.fn(function* <Page extends { TotalCount: number }, I
 /** A key outside the stack, or one a running function knows by ID. */
 export interface KeyRef {
   /**
-   * Its ID. With an alias, also give the `arn` of the key. RAM looks at that, and
-   * {@link Decrypt} needs it to know the key.
+   * Its ID, or its ACS resource name. With an alias, also give the `arn` of the key. RAM
+   * looks at that, and {@link Decrypt} needs it to know the key.
    */
   keyId: string;
   /** @default the ambient region */
   region?: string;
-  /** Its ACS resource name. Without it a grant covers this ID in any region and account. */
+  /**
+   * Its ACS resource name, `acs:kms:<region>:<account>:key/<id>`. Without it a grant covers
+   * this ID in any region and account. {@link Decrypt} takes no other text, and no other
+   * key than the one in `keyId`.
+   */
   arn?: string;
 }
 /** What a cryptographic binding works on. */
@@ -48,19 +52,38 @@ export const locateKey = Effect.fn(function* (key: KeyTarget) {
   return Effect.all({ keyId, region });
 });
 
+/** The ACS resource name of one key, as KMS writes it. */
+const KEY_ARN = /^acs:kms:[\w-]+:\d+:key\/([\w-]+)$/;
+/** An alias, or its ACS resource name. Either can stand for another key tomorrow. */
+const ALIAS = /^(acs:kms:[\w-]+:\d+:)?alias\/./;
 /** The ID in the ID or the ACS resource name of a key. An alias has none. */
-const idOf = (key: string) => /^(?:acs:kms:[^:]*:[^:]*:key\/)?([^:/]+)$/.exec(key)?.[1];
+const idOf = (key: string) => KEY_ARN.exec(key)?.[1] ?? /^[\w-]+$/.exec(key)?.[0];
 /** Whether two of these are the same key. */
 export const isSameKey = (a: string, b: string) => idOf(a) !== undefined && idOf(a) === idOf(b);
 /** Read at request time which key a target is, to compare it with the one in an answer. */
 export const identifyKey = Effect.fn(function* (key: KeyTarget) {
-  // The grant is on the ACS resource name, so that one counts.
-  const name = yield* attribute<string>(isResource(key) ? key.keyId : (key.arn ?? key.keyId));
-  return Effect.flatMap(name, (value) => {
-    const id = idOf(value);
-    return id === undefined
-      ? Effect.fail(invalid(`${value} does not tell which key it is. Also give the arn of the key`))
-      : Effect.succeed(id);
+  const target = Effect.all({
+    keyId: yield* attribute<string>(key.keyId),
+    arn: yield* attribute<string | undefined>(isResource(key) ? undefined : key.arn),
+  });
+  return Effect.gen(function* () {
+    const { keyId, arn } = yield* target;
+    const id = idOf(keyId);
+    if (arn === undefined)
+      return (
+        id ??
+        (yield* invalid(`${keyId} does not tell which key it is. Also give the arn of the key`))
+      );
+    const granted = KEY_ARN.exec(arn)?.[1];
+    if (granted === undefined)
+      return yield* invalid(
+        `${JSON.stringify(arn)} is not the arn of a key, which is acs:kms:<region>:<account>:key/<id>`,
+      );
+    // Only KMS knows the key of an alias, but not every arn is in the same place.
+    const alias = ALIAS.exec(keyId);
+    const agree = alias ? arn.startsWith(alias[1] ?? "") : keyId === arn || keyId === granted;
+    if (!agree) return yield* invalid(`The keyId ${keyId} and the arn ${arn} are not the same key`);
+    return granted;
   });
 });
 

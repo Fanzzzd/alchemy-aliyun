@@ -76,7 +76,9 @@ const isThrottled = ({ status, code }: Details) =>
   /^(?:QpsLimitExceeded|(?:Project|Shard)?(?:Read|Write)QuotaExceed)$/.test(code);
 const transient = (d: Details, idempotent = false) => {
   const { status, code } = d;
-  if (status === 0) return idempotent && code === "TransportError";
+  // It may have taken effect, even if the server says that it came too fast.
+  if (d.uncertain && !idempotent) return false;
+  if (status === 0) return code === "TransportError";
   if (isThrottled(d)) return true;
   if ([401, 403, 404, 409, 412].includes(status)) return false;
   return (

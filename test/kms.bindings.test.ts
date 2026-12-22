@@ -205,6 +205,8 @@ describe("Decrypt for a role that may use two keys", () => {
     ["its resource name", { keyId: keys.data }],
     ["both", { keyId: "data", arn: keys.data }],
     ["an alias and its resource name", { keyId: "alias/app", arn: keys.data }],
+    ["two resource names", { keyId: arnOf("alias/app"), arn: keys.data }],
+    ["the same one twice", { keyId: keys.data, arn: keys.data }],
   ])("opens the data of its own key alone, named by %s", (_, key) =>
     withKeys(both, async (w) => {
       const { own, foreign } = await w.runWith(
@@ -295,18 +297,69 @@ describe("Decrypt for a role that may use two keys", () => {
       }
     }),
   );
-  it.each([{ keyId: "alias/app" }, { keyId: "alias/app", arn: arnOf("alias/app") }])(
-    "does not guess the key of %j, and sends nothing",
-    (key) =>
-      withKeys(both, async (w) => {
-        const program = Effect.gen(function* () {
-          return yield* Effect.flip((yield* KMS.Decrypt(key))({ ciphertextBlob: "YQ==" }));
-        });
-        expect(await w.runIn("app", program)).toMatchObject({
-          message: expect.stringMatching(/alias\/app does not tell which key it is/),
-        });
-        expect(w.count("Decrypt")).toBe(0);
-      })(),
+  const unknown = "does not tell which key it is";
+  const noKey = "is not the arn of a key, which is acs:kms:<region>:<account>:key/<id>";
+  const apart = "are not the same key";
+  it.each<[string, string, Aliyun.KMS.KeyRef[]]>([
+    ["an alias alone", unknown, [{ keyId: "alias/app" }, { keyId: arnOf("alias/app") }]],
+    ["no name at all", unknown, [{ keyId: "" }, { keyId: "key/data" }, { keyId: "da*" }]],
+    [
+      "an alias with an arn that is none of a key",
+      noKey,
+      [
+        "data",
+        "",
+        "key/data",
+        "alias/app",
+        arnOf("alias/app"),
+        arnOf("secret/data"),
+        arnOf("key/"),
+        arnOf("key/*"),
+        arnOf("key/data/more"),
+        arnOf("key/data") + "\n",
+        " " + arnOf("key/data"),
+        "acs:kms:*:*:key/data",
+        "acs:kms:::key/data",
+        "acs:oss:cn-hongkong:123456:key/data",
+        "arn:kms:cn-hongkong:123456:key/data",
+      ].map((arn) => ({ keyId: "alias/app", arn })),
+    ],
+    ["an ID with a bare ID as its arn", noKey, [{ keyId: "data", arn: "data" }]],
+    [
+      "an ID with the arn of another key",
+      apart,
+      [
+        { keyId: "other", arn: keys.data },
+        { keyId: keys.other, arn: keys.data },
+        { keyId: "", arn: keys.data },
+        { keyId: "key/data", arn: keys.data },
+      ],
+    ],
+    [
+      "resource names in two places",
+      apart,
+      [
+        { keyId: "acs:kms:cn-beijing:123456:key/data", arn: keys.data },
+        { keyId: "acs:kms:cn-hongkong:654321:key/data", arn: keys.data },
+        { keyId: "acs:kms:cn-beijing:123456:alias/app", arn: keys.data },
+      ],
+    ],
+  ])("does not guess the key of %s, and sends nothing", (_, message, targets) =>
+    withKeys(both, async (w) => {
+      const errors = await w.runIn(
+        "app",
+        Effect.forEach(targets, (key) =>
+          Effect.gen(function* () {
+            return yield* Effect.flip((yield* KMS.Decrypt(key))({ ciphertextBlob: "YQ==" }));
+          }),
+        ),
+      );
+      for (const error of errors) {
+        expect(error).toBeInstanceOf(Aliyun.AliyunValidationError);
+        expect(error).toMatchObject({ message: expect.stringContaining(message) });
+      }
+      expect(w.count("Decrypt")).toBe(0);
+    })(),
   );
 });
 

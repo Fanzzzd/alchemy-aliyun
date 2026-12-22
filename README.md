@@ -225,12 +225,12 @@ No binding grants a permission on object tags. A `CopyObject` from an object tha
 Some bindings need more than their own grant:
 
 - A secret that a key of yours encrypts needs a permission on that key too. A binding asks for it if the `KMS.Secret` has its `encryptionKeyId` in its props, or if you give it with the name of the secret, `{ secretName, arn, encryptionKeyId }`.
-- A key named by its alias needs its `arn` as well, `{ keyId: "alias/app", arn }`, because RAM checks the key.
+- A key named by its alias needs its `arn` as well, `{ keyId: "alias/app", arn }`, because RAM checks the key. `KMS.Decrypt` fails without it, and also if `arn` is not `acs:kms:<region>:<account>:key/<id>` or names another key than `keyId`.
 - `CR.GetAuthorizationToken` returns a login with the registry permissions of its caller. Without `cr:PullRepository` or `cr:PushRepository` on the role, the login can do nothing. No binding grants them.
 
 The MNS bindings take `{ internal: true }` to use the endpoint inside a VPC. It is off by default and does not change the grant.
 
-`MNS.ReceiveMessage` hides what it receives, so a request without a clear answer is not repeated. It fails with `uncertain: true`, and messages it may have taken come back after the `visibilityTimeout` of the queue.
+`MNS.ReceiveMessage` hides what it receives, so a request without a clear answer is not repeated, and a 503 of a busy server is none. It fails with `uncertain: true`, and messages it may have taken come back after the `visibilityTimeout` of the queue.
 
 `Aliyun.OSS.bindings` and `Aliyun.FC.bindings` provide every binding of a service at once, and so do those of `KMS`, `MNS`, `SLS` and `CR`.
 
@@ -265,7 +265,7 @@ Use `AliyunBindings.withClient()` for an API without a binding, and `RAM.evaluat
 - Some changes to a `KMS.Secret`, `SLS.Project`, `CAS.Certificate` or `MNS.Subscription` replace it. With a name of your own, the old one is deleted first, because the name can exist only once. `SLS.Project` then loses its logs. A `KMS.Secret` keeps its name through its recovery window, so such a replacement fails until `forceDeleteWithoutRecovery: true` is deployed. Generated names avoid all of this.
 - A `CAS.Certificate` with other contents under the same name is refused, also when it shows up during the deployment. `--adopt` deletes it and uploads yours.
 - Elsewhere `--adopt` refuses what cannot be changed to match: an `MNS.Subscription` with another `endpoint`, `filterTag` or `notifyContentFormat`, an `SLS.Project` with another `dataRedundancyType`, and a `KMS.Secret` with another key or instance.
-- Removing the `encryptionKeyId` of a `KMS.Secret` replaces it, like changing it.
+- Removing the `encryptionKeyId` of a `KMS.Secret` or the `filterTag` of an `MNS.Subscription` replaces it, like changing it.
 - Deploying a `KMS.Secret` whose name is still in its recovery window needs `--adopt`. It restores the secret and adds the new value as a version.
 - Only the value `true` turns on `forceDeleteWithoutRecovery` and `forceDelete`, not text such as `"true"`.
 

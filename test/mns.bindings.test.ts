@@ -314,6 +314,7 @@ describe("ReceiveMessage", () => {
     ["ReceiveMessage", 1],
     ["BatchReceiveMessage", 2],
   ])("%s", (operation, maxMessages) => {
+    const busy = { _tag: "AliyunThrottledError", status: 503, code: "Throttling" };
     const receiveOnce = Effect.gen(function* () {
       return yield* (yield* MNS.ReceiveMessage(jobs))({ maxMessages });
     });
@@ -331,6 +332,10 @@ describe("ReceiveMessage", () => {
       ["cannot be read", "garbled", { code: "MalformedResponse" }, maxMessages],
       ["never came", "disconnect", { code: "TransportError", status: 0 }, 0],
       ["came from a gateway", { status: 503, code: "ServiceUnavailable" }, { status: 503 }, 0],
+      // A server that fails by saying that it is too busy may still have hidden the messages.
+      ["is a busy server", { ...lost, status: 503, code: "Throttling" }, busy, maxMessages],
+      ["is a busy gateway", { status: 503, code: "Throttling" }, busy, 0],
+      ["is another busy one", { status: 503, code: "QpsLimitExceeded" }, { status: 503 }, 0],
       ["came too late", { status: 408, code: "RequestTimeout" }, { status: 408 }, 0],
     ])("is not repeated when its answer %s", (_, fault, problem, taken) =>
       asAccount(
