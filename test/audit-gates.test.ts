@@ -1,0 +1,339 @@
+// Mutation tests of the audit commands. Each one breaks a copy of the
+// repository in one way, builds it and runs the real command on it. A gate that
+// can be passed with one of these mistakes checks nothing.
+import { execFile } from "node:child_process";
+import { cp, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+
+const root = resolve(import.meta.dirname, "..");
+const COPIED = ["src", "test", "scripts", "package.json", "tsconfig.build.json"];
+
+const run = (cwd: string, ...args: string[]) =>
+  new Promise<{ code: number; output: string }>((done) => {
+    execFile(process.execPath, args, { cwd, maxBuffer: 1 << 26 }, (error, stdout, stderr) => {
+      const code = error ? (typeof error.code === "number" ? error.code : -1) : 0;
+      done({ code, output: stdout + stderr });
+    });
+  });
+type Audit = "audit-services" | "audit-protocol";
+/** `from` is replaced by `to`. A file that does not exist yet starts out empty, with `from: ""`. */
+type Change = { path: string; from: string; to: string };
+
+/** Run an audit on a changed copy, the way `pnpm audit:…` runs it. */
+async function audit(name: Audit, changes: readonly Change[]) {
+  const copy = await realpath(await mkdtemp(join(tmpdir(), "alchemy-aliyun-audit-")));
+  try {
+    for (const path of COPIED) await cp(join(root, path), join(copy, path), { recursive: true });
+    await symlink(join(root, "node_modules"), join(copy, "node_modules"), "dir");
+    for (const { path, from, to } of changes) {
+      const text = from === "" ? "" : await readFile(join(copy, path), "utf8");
+      // A change that no longer fits the source would prove nothing.
+      if (from !== "" && text.split(from).length !== 2) throw Error(`${path} has not one: ${from}`);
+      await writeFile(
+        join(copy, path),
+        text.replace(from, () => to),
+      );
+    }
+    // The mistake has to be one the compiler accepts.
+    const built = await run(copy, "node_modules/typescript/bin/tsc", "-p", "tsconfig.build.json");
+    expect(built).toEqual({ code: 0, output: "" });
+    return await run(copy, `scripts/${name}.mjs`);
+  } finally {
+    await rm(copy, { recursive: true, force: true });
+  }
+}
+
+const GET = "src/OSS/GetObjectHttp.ts";
+const GRANT = 'grants: [{ action: "oss:GetObject", on: "objects" }],';
+const INVOKE = "src/FC/InvokeFunctionHttp.ts";
+const CLIENT = "src/Protocol/client.ts";
+const importOf = (path: string) => ({ path, from: 'import { Effect, Layer } from "effect";' });
+const define = (path: string, code: string): Change => ({
+  ...importOf(path),
+  to: `import { Effect, Layer } from "effect";\n${code}`,
+});
+
+const mutations: Record<
+  Audit,
+  [name: string, changes: readonly Change[], problems: readonly (string | RegExp)[]][]
+> = {
+  "audit-services": [
+    [
+      "a wildcard action in a constant that a binding refers to",
+      [
+        define(GET, 'const wide = "oss:*";'),
+        { path: GET, from: GRANT, to: 'grants: [{ action: wide, on: "objects" }],' },
+      ],
+      [
+        /GetObjectHttp\.ts:\d+ has a grant that is not written out: action wide/,
+        /GetObjectHttp\.ts:\d+ names the action "oss:\*" outside a grant/,
+        'Aliyun.OSS.GetObject asks for the action "oss:*"',
+      ],
+    ],
+    [
+      "a wildcard action in a whole grant that a binding refers to",
+      [
+        define(GET, 'const all = [{ action: "oss:*", on: "objects" }] as const;'),
+        { path: GET, from: GRANT, to: "grants: all," },
+      ],
+      [
+        /has grants this audit cannot read: grants all/,
+        'Aliyun.OSS.GetObject asks for the action "oss:*"',
+      ],
+    ],
+    [
+      "a wildcard put together so that no text shows it",
+      [
+        define(INVOKE, 'const wide = ["fc", "*"].join(":");'),
+        { path: INVOKE, from: 'Action: ["fc:InvokeFunction"]', to: "Action: [wide]" },
+      ],
+      [
+        /InvokeFunctionHttp\.ts:\d+ has a grant that is not written out: Action \[wide\]/,
+        'Aliyun.FC.InvokeFunction asks for the action "fc:*"',
+      ],
+    ],
+    [
+      "an action computed at runtime, even one that is not too wide",
+      [
+        {
+          path: GET,
+          from: GRANT,
+          to: 'grants: [{ action: "oss:" + (process.env.ACTION ?? "GetObject"), on: "objects" }],',
+        },
+      ],
+      [/GetObjectHttp\.ts:\d+ has a grant that is not written out: action "oss:" \+/],
+    ],
+    [
+      "a grant that arrives through a spread",
+      [
+        define(GET, 'const more = [{ action: "oss:PutObject", on: "objects" }] as const;'),
+        {
+          path: GET,
+          from: GRANT,
+          to: 'grants: [{ action: "oss:GetObject", on: "objects" }, ...more],',
+        },
+      ],
+      [/has grants this audit cannot read: grants/],
+    ],
+    [
+      "a binding on every function instead of the one it names",
+      [
+        {
+          path: INVOKE,
+          from: 'fcArn("*", "*", "functions/" + String(fn.functionName))',
+          to: 'fcArn("*", "*", ["functions", fn.functionName && "*"].join("/"))',
+        },
+      ],
+      ['asks for fc:InvokeFunction on "acs:fc:*:*:functions/*"'],
+    ],
+    [
+      "shared code that gives every OSS binding all buckets",
+      [
+        {
+          path: "src/OSS/BindingHttp.ts",
+          from: 'ossArn(name, on === "objects" ? "*" : undefined)',
+          to: 'ossArn(name && "*", on === "objects" ? "*" : undefined)',
+        },
+      ],
+      [
+        'Aliyun.OSS.GetObject asks for oss:GetObject on "acs:oss:*:*:*/*"',
+        'Aliyun.OSS.ListObjectsV2 asks for oss:ListObjects on "acs:oss:*:*:*"',
+      ],
+    ],
+    [
+      "shared code that adds an action of its own",
+      [
+        {
+          path: "src/OSS/BindingHttp.ts",
+          from: "Action: [action],",
+          to: 'Action: [action, "oss:PutObject"],',
+        },
+      ],
+      [
+        /BindingHttp\.ts:\d+ has a grant that is not written out/,
+        "Aliyun.OSS.HeadObject asks for oss:PutObject, which src/OSS/HeadObjectHttp.ts does not say",
+      ],
+    ],
+    [
+      "an exported resource without a registration or a test",
+      [
+        {
+          path: "src/FC/Layer.ts",
+          from: "",
+          to: `import { Resource } from "alchemy/Resource";
+export type Layer = Resource<"Aliyun.FC.Layer", { name: string }, { name: string }>;
+export const Layer = Resource<Layer>("Aliyun.FC.Layer");
+`,
+        },
+        {
+          path: "src/FC/index.ts",
+          from: 'export * from "./Alias.js";',
+          to: 'export * from "./Alias.js";\nexport * from "./Layer.js";',
+        },
+      ],
+      [
+        "src/Providers.ts does not register Aliyun.FC.Layer",
+        "test/ has no active test with an expect that uses FC.Layer",
+      ],
+    ],
+    [
+      "an exported resource that src/ declares in a roundabout way",
+      [
+        {
+          path: "src/FC/Alias.ts",
+          from: 'export const Alias = Resource<Alias>("Aliyun.FC.Alias");',
+          to: `export const Alias = Resource<Alias>("Aliyun.FC.Alias");
+const declare = Resource;
+export const Hidden = declare<Resource<"Aliyun.FC.Hidden", {}, {}>>("Aliyun.FC.Hidden");`,
+        },
+      ],
+      ["src/FC exports Hidden (Aliyun.FC.Hidden) without a declaration in plain sight"],
+    ],
+    [
+      "a resource that lost its registration",
+      [{ path: "src/Providers.ts", from: "\n  userGroupProvider,", to: "" }],
+      ["src/Providers.ts does not register Aliyun.RAM.Group"],
+    ],
+    [
+      "a resource whose only tests are skipped",
+      [
+        {
+          path: "test/dns.test.ts",
+          from: 'it(\n  "changes a DNS.RecordSet',
+          to: 'it.skip(\n  "changes a DNS.RecordSet',
+        },
+      ],
+      ["test/ has no active test with an expect that uses DNS.RecordSet"],
+    ],
+  ],
+  "audit-protocol": [
+    [
+      'the version "1999-01-01" on every signed request',
+      [{ path: CLIENT, from: "version: version[service],", to: 'version: "1999-01-01",' }],
+      [
+        "GetCallerIdentity uses API version 1999-01-01, documented as sts 2015-04-01",
+        "CreateRole uses API version 1999-01-01, documented as ram 2015-05-01",
+        "CreateVpc uses API version 1999-01-01, documented as vpc 2016-04-28",
+        "CreateSecurityGroup uses API version 1999-01-01, documented as ecs 2014-05-26",
+        "CreateDBInstance uses API version 1999-01-01, documented as rds 2014-08-15",
+        "AddDomainRecord uses API version 1999-01-01, documented as alidns 2015-01-09",
+        "CreateFunction uses API version 1999-01-01, documented as fc 2023-03-30",
+      ],
+    ],
+    ...(
+      [
+        ["sts", "2015-04-01", "AssumeRole"],
+        ["ram", "2015-05-01", "GetGroup"],
+        ["fc", "2023-03-30", "InvokeFunction"],
+      ] as const
+    ).map(([service, version, action]): (typeof mutations)["audit-protocol"][number] => [
+      `the version "1999-01-01" for ${service} alone`,
+      [{ path: CLIENT, from: `${service}: "${version}"`, to: `${service}: "1999-01-01"` }],
+      [`${action} uses API version 1999-01-01, documented as ${service} ${version}`],
+    ]),
+    [
+      "a version that is changed after signing",
+      [
+        {
+          path: CLIENT,
+          from: "headers: request.headers,",
+          to: 'headers: { ...request.headers, "x-acs-version": version.ram },',
+        },
+      ],
+      [
+        "CreateVpc uses API version 2015-05-01, documented as vpc 2016-04-28",
+        "vpc CreateVpc in cn-hongkong is not signed as documented: SignatureDoesNotMatch",
+      ],
+    ],
+    [
+      "a host that is not the one that was signed",
+      [
+        {
+          path: CLIENT,
+          from: '"https://" + host)',
+          to: '"https://" + host.replace("ram", "ims"))',
+        },
+      ],
+      [
+        "CreateRole goes to ims.aliyuncs.com, documented as ram.aliyuncs.com",
+        "ram CreateRole in cn-hongkong is not signed as documented: SignatureDoesNotMatch",
+      ],
+    ],
+    [
+      "the wrong method for an RPC operation",
+      [
+        {
+          path: CLIENT,
+          from: 'method: "POST",\n      form: params,',
+          to: 'method: "PUT",\n      form: params,',
+        },
+      ],
+      ["DescribeDomains is sent as PUT /, documented as POST"],
+    ],
+    [
+      "the wrong path for one FC operation",
+      [{ path: "src/FC/Alias.ts", from: '+ "/aliases";', to: '+ "/alias";' }],
+      ["CreateAlias is sent as POST /2023-03-30/functions/audit/alias, documented as POST"],
+    ],
+    [
+      "an ACS3 signature that leaves the query out",
+      [{ path: "src/Protocol/acs3.ts", from: "    path,\n    query,", to: '    path,\n    "",' }],
+      ["ram CreateRole in cn-hongkong is not signed as documented: SignatureDoesNotMatch"],
+    ],
+    [
+      "an OSS host inside the region for requests from outside",
+      [
+        {
+          path: "src/Region.ts",
+          from: 'oss-${r}${internal ? "-internal" : ""}',
+          to: 'oss-${r}${internal ? "" : "-internal"}',
+        },
+      ],
+      [
+        "src/Region.ts: oss is oss-cn-hongkong-internal.aliyuncs.com, documented as oss-cn-hongkong.aliyuncs.com",
+        "Aliyun.OSS.GetObject in cn-hongkong goes to audit-bucket.oss-cn-hongkong-internal.aliyuncs.com",
+      ],
+    ],
+    [
+      "an operation whose name is computed",
+      [{ path: "src/VPC/index.ts", from: '"DeleteVpc"', to: '"Delete" + "Vpc"' }],
+      [/src\/VPC\/index\.ts:\d+ sends an operation this audit cannot read/],
+    ],
+    [
+      "a client method that is called under another name",
+      [
+        {
+          path: "src/RAM/Group.ts",
+          from: "export const groupProvider",
+          to: 'export const listGroups = ({ rpc: send }: Client) =>\n  send("ram", "ListGroups", {}, z.unknown());\nexport const groupProvider',
+        },
+      ],
+      [/src\/RAM\/Group\.ts:\d+ takes `rpc` off the client, which hides what it sends/],
+    ],
+    [
+      "an operation that is not documented",
+      [{ path: "src/VPC/index.ts", from: '"DescribeVpcs"', to: '"ListVpcs"' }],
+      [
+        "ListVpcs is not a documented operation in scripts/lib/official.mjs",
+        /src\/VPC\/index\.ts:\d+ sends ListVpcs, which scripts\/lib\/official\.mjs has not for vpc/,
+      ],
+    ],
+  ],
+};
+
+const names: readonly Audit[] = ["audit-services", "audit-protocol"];
+describe.concurrent.each(names)("%s", (name) => {
+  it("passes on an unchanged copy", { timeout: 120_000 }, async ({ expect }) => {
+    const { code, output } = await audit(name, []);
+    expect(output).toMatch(new RegExp(`^${name}: \\d+ `));
+    expect(code).toBe(0);
+  });
+  for (const [mistake, changes, problems] of mutations[name])
+    it("refuses " + mistake, { timeout: 120_000 }, async ({ expect }) => {
+      const { code, output } = await audit(name, changes);
+      for (const problem of problems) expect.soft(output).toMatch(problem);
+      expect(code).toBe(1);
+    });
+});

@@ -1,8 +1,10 @@
 import { Effect } from "effect";
 import { z } from "zod";
-import { AliyunConflictError, checked, invalid } from "../Errors.js";
+import { AliyunApiError, AliyunConflictError, checked, invalid } from "../Errors.js";
 import { optional } from "../Lifecycle.js";
+import { isUnknownEntity, readBack, whilePropagating } from "../Propagation.js";
 import type { Client } from "../Protocol/client.js";
+import type { Params } from "../Protocol/common.js";
 import {
   canonicalizePolicyDocument,
   MAX_POLICY_DOCUMENT_BYTES,
@@ -20,7 +22,7 @@ export interface PolicyRef {
   policyType: PolicyType;
 }
 /** Whom a policy is attached to. */
-export type Grantee = { kind: "Role" | "User"; name: string };
+export type Grantee = { kind: "Role" | "User" | "Group"; name: string };
 
 /** RAM keeps at most five versions of a custom policy. */
 const MAX_POLICY_VERSIONS = 5;
@@ -53,7 +55,7 @@ const roleSchema = z.object({
 });
 
 /** Treat "already exists" as success, for writes that are the same every time. */
-const existing = <A, E, R>(write: Effect.Effect<A, E, R>) =>
+export const existing = <A, E, R>(write: Effect.Effect<A, E, R>) =>
   write.pipe(
     Effect.asVoid,
     Effect.catchIf(
@@ -146,7 +148,12 @@ export const putPolicy = Effect.fn(function* (
       { PolicyName: policyName, NewDescription: description },
       z.unknown(),
     );
-  return (yield* getPolicy(c, policyName)) ?? (yield* invalid("RAM policy missing after write"));
+  return yield* readBack(
+    c,
+    "RAM policy " + policyName,
+    getPolicy(c, policyName),
+    (policy) => canonicalizePolicyDocument(policy.document) === PolicyDocument,
+  );
 });
 /** Delete a custom policy with its versions. It must be detached first. */
 export const removePolicy = Effect.fn(function* (c: Client, policyName: string) {
@@ -156,25 +163,57 @@ export const removePolicy = Effect.fn(function* (c: Client, policyName: string) 
     (v) => deleteVersion(c, policyName, v.VersionId),
     { discard: true },
   );
-  yield* optional(c.rpc("ram", "DeletePolicy", { PolicyName: policyName }, z.unknown()));
+  yield* detached(
+    c,
+    optional(c.rpc("ram", "DeletePolicy", { PolicyName: policyName }, z.unknown())),
+  );
 });
+/** Delete something right after taking away what blocked it, which RAM may still see for a moment. */
+export const detached = <A, E, R>(c: Client, remove: Effect.Effect<A, E, R>) =>
+  whilePropagating(
+    c,
+    remove,
+    (e) =>
+      e instanceof AliyunConflictError &&
+      /^DeleteConflict\.(Policy\.(Role|User|Group|Version)|Role\.Policy|User\.(Policy|Group|AccessKey)|Group\.(Policy|User))$/.test(
+        e.code,
+      ),
+  );
 
+const attachments = {
+  Role: {
+    attach: (c: Client, p: Params) => c.rpc("ram", "AttachPolicyToRole", p, z.unknown()),
+    detach: (c: Client, p: Params) => c.rpc("ram", "DetachPolicyFromRole", p, z.unknown()),
+    list: (c: Client, p: Params) => c.rpc("ram", "ListPoliciesForRole", p, attachedSchema),
+  },
+  User: {
+    attach: (c: Client, p: Params) => c.rpc("ram", "AttachPolicyToUser", p, z.unknown()),
+    detach: (c: Client, p: Params) => c.rpc("ram", "DetachPolicyFromUser", p, z.unknown()),
+    list: (c: Client, p: Params) => c.rpc("ram", "ListPoliciesForUser", p, attachedSchema),
+  },
+  Group: {
+    attach: (c: Client, p: Params) => c.rpc("ram", "AttachPolicyToGroup", p, z.unknown()),
+    detach: (c: Client, p: Params) => c.rpc("ram", "DetachPolicyFromGroup", p, z.unknown()),
+    list: (c: Client, p: Params) => c.rpc("ram", "ListPoliciesForGroup", p, attachedSchema),
+  },
+};
 const attachment = (to: Grantee, p: PolicyRef) => ({
   PolicyName: p.policyName,
   PolicyType: p.policyType,
   [to.kind + "Name"]: to.name,
 });
+/** Attach a policy. Either side may be so new that RAM does not know it everywhere. */
 export const attachPolicy = (c: Client, to: Grantee, policy: PolicyRef) =>
-  existing(c.rpc("ram", "AttachPolicyTo" + to.kind, attachment(to, policy), z.unknown()));
+  whilePropagating(
+    c,
+    existing(attachments[to.kind].attach(c, attachment(to, policy))),
+    isUnknownEntity,
+  );
 export const detachPolicy = (c: Client, from: Grantee, policy: PolicyRef) =>
-  optional(
-    c.rpc("ram", "DetachPolicyFrom" + from.kind, attachment(from, policy), z.unknown()),
-  ).pipe(Effect.asVoid);
+  optional(attachments[from.kind].detach(c, attachment(from, policy))).pipe(Effect.asVoid);
 /** Whether `policy` is attached. RAM returns every attached policy in one page. */
 export const isAttached = (c: Client, to: Grantee, policy: PolicyRef) =>
-  optional(
-    c.rpc("ram", "ListPoliciesFor" + to.kind, { [to.kind + "Name"]: to.name }, attachedSchema),
-  ).pipe(
+  optional(attachments[to.kind].list(c, { [to.kind + "Name"]: to.name })).pipe(
     Effect.map((r) =>
       Boolean(
         r?.Policies.Policy.some(
@@ -213,16 +252,25 @@ export const putRole = Effect.fn(function* (
   const document = canonicalizePolicyDocument(role.trust);
   const live = yield* getRole(c, roleName);
   if (!live)
-    yield* c.rpc(
-      "ram",
-      "CreateRole",
-      {
-        RoleName: roleName,
-        Description: description,
-        AssumeRolePolicyDocument: document,
-        MaxSessionDuration: maxSessionDuration,
-      },
-      z.unknown(),
+    yield* whilePropagating(
+      c,
+      c.rpc(
+        "ram",
+        "CreateRole",
+        {
+          RoleName: roleName,
+          Description: description,
+          AssumeRolePolicyDocument: document,
+          MaxSessionDuration: maxSessionDuration,
+        },
+        z.unknown(),
+      ),
+      // RAM checks that the users and roles a trust policy names exist. The
+      // document itself is valid, so a refusal can only mean one of them is new.
+      (e) =>
+        role.trust.Statement.some((s) => s.Principal.RAM !== undefined) &&
+        (isUnknownEntity(e) ||
+          (e instanceof AliyunApiError && e.code === "MalformedPolicyDocument")),
     );
   else if (
     canonicalizePolicyDocument(live.assumeRolePolicyDocument) !== document ||
@@ -240,10 +288,12 @@ export const putRole = Effect.fn(function* (
       },
       z.unknown(),
     );
-  return (yield* getRole(c, roleName)) ?? (yield* invalid("RAM role missing after write"));
+  return yield* readBack(c, "RAM role " + roleName, getRole(c, roleName));
 });
 export const removeRole = (c: Client, roleName: string) =>
-  optional(c.rpc("ram", "DeleteRole", { RoleName: roleName }, z.unknown())).pipe(Effect.asVoid);
+  detached(c, optional(c.rpc("ram", "DeleteRole", { RoleName: roleName }, z.unknown()))).pipe(
+    Effect.asVoid,
+  );
 
 /** Trust policy that lets Alibaba Cloud services assume a role. */
 export const trustServices = (service: string | readonly string[]): RamTrustDocument => ({
@@ -256,6 +306,9 @@ export interface BoundPolicy {
   roleName: string;
   policyName: string;
 }
+/** What the bound policy grants now. */
+export const boundStatements = (c: Client, policyName: string) =>
+  getPolicy(c, policyName).pipe(Effect.map((policy) => policy?.document.Statement ?? []));
 /** Put the statements in the bound policy and attach it. RAM has no inline policies. */
 export const grantBound = Effect.fn(function* (
   c: Client,
@@ -272,12 +325,10 @@ export const grantBound = Effect.fn(function* (
     { policyName: bound.policyName, policyType: "Custom" },
   );
 });
-/** Detach the bound policy from its role. The policy itself stays. */
-export const detachBound = (c: Client, bound: BoundPolicy) =>
+/** Detach the bound policy from its role and delete it. */
+export const revokeBound = (c: Client, bound: BoundPolicy) =>
   detachPolicy(
     c,
     { kind: "Role", name: bound.roleName },
     { policyName: bound.policyName, policyType: "Custom" },
-  );
-export const revokeBound = (c: Client, bound: BoundPolicy) =>
-  detachBound(c, bound).pipe(Effect.andThen(removePolicy(c, bound.policyName)));
+  ).pipe(Effect.andThen(removePolicy(c, bound.policyName)));

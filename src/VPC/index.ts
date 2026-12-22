@@ -182,35 +182,20 @@ const ready = <A extends { status: string }, E>(read: Effect.Effect<A | undefine
       v ? Effect.succeed(v) : Effect.fail(invalid("Missing network resource")),
     ),
   );
-const destroy = Effect.fn(function* (
-  c: Client,
-  type: "Vpc" | "VSwitch" | "SecurityGroup",
-  id: string,
-  token: string,
-) {
-  const read = type === "Vpc" ? getVpc : type === "VSwitch" ? getSwitch : getGroup;
-  yield* optional(
-    c.rpc(
-      type === "SecurityGroup" ? "ecs" : "vpc",
-      "Delete" + type,
-      {
-        RegionId: c.region,
-        [type + "Id"]: id,
-        ClientToken: sha256("delete" + token),
-      },
-      z.unknown(),
-    ),
-  );
-  yield* poll(
-    "Delete" + type,
-    optional(
-      Effect.gen(function* () {
-        return yield* read(c, id);
-      }),
-    ),
-    (v) => !v,
-  );
+/** What every deletion says. Repeating one is safe while the token is the same. */
+const deletion = (c: Client, instanceId: string) => ({
+  RegionId: c.region,
+  ClientToken: sha256("delete" + instanceId),
 });
+/** Delete a network resource, and wait until it is gone. */
+const destroy = <A, E1, E2>(
+  remove: Effect.Effect<unknown, E1>,
+  read: Effect.Effect<A | undefined, E2>,
+) =>
+  optional(remove).pipe(
+    Effect.andThen(poll("Network deletion", optional(read), (v) => !v)),
+    Effect.asVoid,
+  );
 export const vpcProvider = provider(Vpc, (client) => ({
   stables: ["vpcId", "region", "cidrBlock"],
   diff: ({ olds, news, output }) =>
@@ -244,7 +229,19 @@ export const vpcProvider = provider(Vpc, (client) => ({
       return yield* ready(getVpc(c, key));
     }),
   delete: ({ output, instanceId }) =>
-    client(output.region).pipe(Effect.flatMap((c) => destroy(c, "Vpc", output.vpcId, instanceId))),
+    client(output.region).pipe(
+      Effect.flatMap((c) =>
+        destroy(
+          c.rpc(
+            "vpc",
+            "DeleteVpc",
+            { ...deletion(c, instanceId), VpcId: output.vpcId },
+            z.unknown(),
+          ),
+          getVpc(c, output.vpcId),
+        ),
+      ),
+    ),
 }));
 export const switchProvider = provider(VSwitch, (client) => ({
   stables: ["vSwitchId", "vpcId", "region", "zoneId", "cidrBlock"],
@@ -293,7 +290,17 @@ export const switchProvider = provider(VSwitch, (client) => ({
     }),
   delete: ({ output, instanceId }) =>
     client(output.region).pipe(
-      Effect.flatMap((c) => destroy(c, "VSwitch", output.vSwitchId, instanceId)),
+      Effect.flatMap((c) =>
+        destroy(
+          c.rpc(
+            "vpc",
+            "DeleteVSwitch",
+            { ...deletion(c, instanceId), VSwitchId: output.vSwitchId },
+            z.unknown(),
+          ),
+          getSwitch(c, output.vSwitchId),
+        ),
+      ),
     ),
 }));
 const fields = (r: Rule) => ({
@@ -343,19 +350,27 @@ export const groupProvider = provider(SecurityGroup, (client) => ({
         );
       const current = yield* ready(getGroup(c, key));
       const desired = news.ingress ?? [];
-      const modify = (op: string, r: Rule) =>
-        c.rpc(
-          "ecs",
-          op + "SecurityGroup",
-          { RegionId: c.region, SecurityGroupId: key, ...fields(r) },
-          z.unknown(),
-        );
-      for (const r of current.ingress) if (!contains(desired, r)) yield* modify("Revoke", r);
-      for (const r of desired) if (!contains(current.ingress, r)) yield* modify("Authorize", r);
+      const target = { RegionId: c.region, SecurityGroupId: key };
+      for (const r of current.ingress)
+        if (!contains(desired, r))
+          yield* c.rpc("ecs", "RevokeSecurityGroup", { ...target, ...fields(r) }, z.unknown());
+      for (const r of desired)
+        if (!contains(current.ingress, r))
+          yield* c.rpc("ecs", "AuthorizeSecurityGroup", { ...target, ...fields(r) }, z.unknown());
       return yield* ready(getGroup(c, key));
     }),
   delete: ({ output, instanceId }) =>
     client(output.region).pipe(
-      Effect.flatMap((c) => destroy(c, "SecurityGroup", output.securityGroupId, instanceId)),
+      Effect.flatMap((c) =>
+        destroy(
+          c.rpc(
+            "ecs",
+            "DeleteSecurityGroup",
+            { ...deletion(c, instanceId), SecurityGroupId: output.securityGroupId },
+            z.unknown(),
+          ),
+          getGroup(c, output.securityGroupId),
+        ),
+      ),
     ),
 }));

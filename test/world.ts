@@ -21,7 +21,11 @@ type Bindings = Layer.Success<typeof bindings>;
 
 function worldOf(cloud: Cloud) {
   const state = Alchemy.inMemoryState();
-  const providers = () => Layer.mergeAll(Aliyun.providers(cloud.credentials), otherCloud);
+  const providers = () =>
+    Layer.mergeAll(Aliyun.providers(cloud.credentials), otherCloud).pipe(
+      // As many tries as in production, without the wait.
+      Layer.provide(Layer.succeed(Aliyun.PropagationRetry, { interval: 1, times: 6 })),
+    );
   const stackOf = <A>(resources: Resources<A>) =>
     Alchemy.Stack("World", { providers: providers(), state }, resources);
   const apply = async <A>(operation: "deploy" | "destroy", resources: Resources<A>) => {

@@ -1,10 +1,11 @@
 import * as Binding from "alchemy/Binding";
 import type { Effect } from "effect";
 import type { AliyunError } from "../Errors.js";
-import type { BucketTarget } from "./BindingHttp.js";
+import type { BucketTarget, VersionedOption } from "./BindingHttp.js";
 
 export interface PresignGetObjectRequest {
   key: string;
+  /** Link to this version instead of the current one. It needs the `versioned` option. */
   versionId?: string;
   /** Seconds the URL stays valid, 1 to 604800. @default 900 */
   expiresIn?: number;
@@ -13,11 +14,13 @@ export interface PresignGetObjectRequest {
   /** `Content-Disposition` OSS answers with, e.g. `attachment; filename="report.pdf"`. */
   responseContentDisposition?: string;
 }
+export type PresignGetObjectOptions = VersionedOption;
 
 /**
  * Create download URLs that work without credentials. It grants
  * `oss:GetObject` on the bucket's objects, because a URL can do only what its
- * signer may do. Signing sends no request.
+ * signer may do. `{ versioned: true }` adds `oss:GetObjectVersion`. Signing
+ * sends no request.
  *
  * A URL signed with STS credentials stops working when they expire, even if
  * `expiresIn` is longer. Function Compute and an assumed role use STS.
@@ -32,6 +35,7 @@ export interface PresignGetObject extends Binding.Service<
   "Aliyun.OSS.PresignGetObject",
   (
     bucket: BucketTarget,
+    options?: PresignGetObjectOptions,
   ) => Effect.Effect<(request: PresignGetObjectRequest) => Effect.Effect<string, AliyunError>>
 > {}
 export const PresignGetObject = Binding.Service<PresignGetObject>("Aliyun.OSS.PresignGetObject");

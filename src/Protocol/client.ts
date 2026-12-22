@@ -9,6 +9,7 @@ import { endpointHost } from "../Region.js";
 import { queryOf, type Params } from "./common.js";
 import { signAcs3Request } from "./acs3.js";
 import { presignOss4Url, signOss4Request, type PresignOss4Request } from "./oss4.js";
+import { PropagationRetry } from "../Propagation.js";
 import { decode, parseXml, listObjects, deleted, deleteObjects } from "./xml.js";
 
 const version = {
@@ -25,9 +26,32 @@ type Service = keyof typeof version;
 const errorSchema = z.object({
   Code: z.string().optional(),
   code: z.string().optional(),
+  Message: z.string().optional(),
+  message: z.string().optional(),
   RequestId: z.string().optional(),
   HostId: z.string().optional(),
+  AccessDeniedDetail: z
+    .object({ AuthAction: z.string().optional(), PolicyType: z.string().optional() })
+    .nullish()
+    .catch(undefined),
 });
+/**
+ * Tell a refusal of the caller from a role the service cannot assume. RAM says
+ * so in `AccessDeniedDetail`, but not every service passes that on, so the
+ * message decides when it is missing.
+ */
+function reasonOf(d: z.infer<typeof errorSchema> | undefined) {
+  const detail = d?.AccessDeniedDetail;
+  if (detail?.PolicyType || detail?.AuthAction)
+    return detail.PolicyType === "AssumeRolePolicy" || detail.AuthAction === "sts:AssumeRole"
+      ? "RoleNotAssumable"
+      : "CallerDenied";
+  const message = d?.Message ?? d?.message ?? "";
+  if (/PassRole/i.test(message)) return "CallerDenied";
+  if (/\bassum\w*\W.*\brole\b|\brole\b.*\b(assum|not exist|not found)/i.test(message))
+    return "RoleNotAssumable";
+  if (/not authorized to (perform|do)/i.test(message)) return "CallerDenied";
+}
 const bodiless = (error: string | undefined) =>
   // OSS answers a failed HEAD with the XML error, base64 encoded, in a header.
   error ? Buffer.from(error, "base64").toString("utf8") : "";
@@ -43,6 +67,7 @@ function failure(action: string, status: number, text: string, requestId?: strin
     /* Gateways can return non-API errors. */
   }
   const code = d?.Code ?? d?.code ?? "HttpError";
+  const reason = reasonOf(d);
   // Error messages may echo request parameters, including passwords.
   return apiError({
     status,
@@ -51,6 +76,7 @@ function failure(action: string, status: number, text: string, requestId?: strin
     message: `${action} failed (${status}, ${code})`,
     requestId: d?.RequestId ?? requestId,
     hostId: d?.HostId,
+    ...(reason ? { reason } : {}),
   });
 }
 export function makeClient(http: Http.HttpClient, c: Credentials, region: string) {
@@ -317,7 +343,8 @@ export function makeClient(http: Http.HttpClient, c: Credentials, region: string
         if (batch.some((k) => !removed.has(k))) return yield* invalid("Incomplete OSS deletion");
       }
     });
-    return { region, accountId, rpc, fc, fcRaw, oss, presign, list, remove };
+    const propagation = yield* PropagationRetry;
+    return { region, accountId, propagation, rpc, fc, fcRaw, oss, presign, list, remove };
   });
 }
 export type Client = Effect.Success<ReturnType<typeof makeClient>>;

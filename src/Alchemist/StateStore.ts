@@ -1,5 +1,5 @@
 import { STORE_FORMAT_FILE } from "alchemy/State/StoreFormat";
-import { Effect } from "effect";
+import { Clock, Effect } from "effect";
 import { z } from "zod";
 import { AliyunEnvironment } from "../Environment.js";
 import { AliyunConflictError, invalid } from "../Errors.js";
@@ -8,8 +8,16 @@ import { configureBucket } from "../OSS/Bucket.js";
 import type { Client } from "../Protocol/client.js";
 import { decode } from "../Protocol/xml.js";
 import {
-  bucketObjects,
+  claim,
+  folderOf,
+  isHeld,
+  isOwned,
   MUTEX_PREFIX,
+  OWNERSHIP_FILE,
+  stateCheck,
+} from "../StateStore/Ownership.js";
+import {
+  bucketObjects,
   stateBucketName,
   verifyConditions,
   type StateOptions,
@@ -37,6 +45,8 @@ export interface StateStoreStatus {
   store: "oss";
   location: StateBucketLocation;
   exists: boolean;
+  /** Whether `bootstrap` or `autoBootstrap` set the bucket up. `teardown` needs it. */
+  owned: boolean;
   /** Whether Alchemy has written state here. */
   initialized: boolean;
   /** Number of state objects under the prefix. */
@@ -61,7 +71,6 @@ const info = z.object({
 const access = z.object({
   PublicAccessBlockConfiguration: z.object({ BlockPublicAccess: z.stringbool() }),
 });
-const folder = (prefix = "") => (prefix ? prefix.replace(/\/+$/, "") + "/" : "");
 
 const locate = Effect.fn(function* (options: StateBucketOptions) {
   const c = yield* (yield* AliyunEnvironment)(options.region);
@@ -86,7 +95,8 @@ const inspect = Effect.fn(function* (c: Client, { bucketName, region }: StateBuc
  * Create the bucket that holds Alchemy state, or check an existing one. The
  * bucket is private, encrypted and closed to public access. An existing bucket
  * keeps its settings unless `force` is set. Either way the call proves that OSS
- * enforces create-only writes there, which the deployment lock depends on.
+ * enforces create-only writes there, which the deployment lock depends on, and
+ * leaves a record that this package manages the state there.
  */
 export const bootstrapStateBucket = Effect.fn("Aliyun.Alchemist.bootstrapStateBucket")(function* (
   options: StateBucketOptions & {
@@ -103,6 +113,7 @@ export const bootstrapStateBucket = Effect.fn("Aliyun.Alchemist.bootstrapStateBu
     );
   if (!existing || options.force) yield* configureBucket(c, bucketName, {}, !existing);
   yield* verifyConditions(bucketObjects(c, bucketName), prefix || "alchemy");
+  yield* claim(c, bucketName, prefix);
   const result: BootstrapResult = {
     status: !existing ? "created" : options.force ? "redeployed" : "adopted",
     store: "oss",
@@ -111,13 +122,50 @@ export const bootstrapStateBucket = Effect.fn("Aliyun.Alchemist.bootstrapStateBu
   return result;
 });
 
+/** Fail unless the bucket holds state of this package, nothing else, and nobody writes to it. */
+const assertOnlyState = Effect.fn(function* (
+  c: Client,
+  { bucketName, prefix }: StateBucketLocation,
+  keys: readonly string[],
+) {
+  if (keys.some((key) => key.startsWith(MUTEX_PREFIX)))
+    return yield* invalid(
+      `State bucket ${bucketName} has a write in progress or an abandoned mutex. Use force to delete it anyway`,
+    );
+  const foreign = (key: string) =>
+    invalid(
+      `Bucket ${bucketName} holds ${key}, which this version does not know as Alchemy state. Use force to delete everything in the bucket`,
+    );
+  // Look at every key first. Only a bucket that passes is worth reading.
+  const checks = yield* Effect.forEach(keys, (key) => {
+    const check = stateCheck(key, prefix);
+    return check ? Effect.succeed({ key, check }) : Effect.fail(foreign(key));
+  });
+  const now = yield* Clock.currentTimeMillis;
+  yield* Effect.forEach(
+    checks,
+    ({ key, check }) =>
+      Effect.gen(function* () {
+        const object = yield* optional(c.oss(bucketName, "GET", {}, { key }));
+        if (!object) return;
+        if (!check(object.text)) return yield* foreign(key);
+        if (isHeld(key, object.text, now))
+          return yield* invalid(
+            `A deployment holds the lease ${key} in state bucket ${bucketName}. Wait for it, or use force`,
+          );
+      }),
+    { concurrency: 8, discard: true },
+  );
+});
+
 /**
  * Delete the state and then its bucket. Everything Alchemy still tracks there
  * becomes unmanaged, so destroy the stacks first.
  *
- * The call deletes nothing when the bucket holds objects outside the state, when
- * it does not look like a state bucket, or when a write is in progress. `force`
- * skips those checks and empties the bucket. A missing bucket is not an error.
+ * The call deletes nothing unless `bootstrap` or `autoBootstrap` set the bucket
+ * up for this prefix, every object in it is state, and no deployment is writing.
+ * An empty bucket needs the record of `bootstrap` too. `force` skips those
+ * checks and empties the bucket. A missing bucket is not an error.
  */
 export const teardownStateBucket = Effect.fn("Aliyun.Alchemist.teardownStateBucket")(function* (
   options: StateBucketOptions & {
@@ -126,24 +174,25 @@ export const teardownStateBucket = Effect.fn("Aliyun.Alchemist.teardownStateBuck
   } = {},
 ) {
   const { c, location } = yield* locate(options);
-  const { bucketName } = location;
+  const { bucketName, prefix } = location;
   const result: TeardownResult = { deleted: [] };
   if (!(yield* inspect(c, location))) return result;
+  if (!options.force && !(yield* isOwned(c, bucketName, prefix)))
+    return yield* invalid(
+      `Nothing records that ${bucketName} is a state bucket${prefix ? " for prefix " + prefix : ""}. Run bootstrap first if it is, or use force to delete everything in the bucket`,
+    );
   const keys = yield* c.list(bucketName, "");
-  if (!options.force && keys.length) {
-    const root = folder(location.prefix);
-    if (keys.some((key) => key.startsWith(MUTEX_PREFIX)))
-      return yield* invalid(
-        `State bucket ${bucketName} has a write in progress or an abandoned mutex. Use force to delete it anyway`,
-      );
-    if (!keys.includes(root + STORE_FORMAT_FILE) || keys.some((key) => !key.startsWith(root)))
-      return yield* invalid(
-        `Bucket ${bucketName} holds objects that are not Alchemy state. Use force to delete them too`,
-      );
-  }
-  yield* c.remove(bucketName, keys);
-  if (keys.length) result.deleted.push(`oss://${bucketName}/ (${keys.length} objects)`);
+  if (!options.force) yield* assertOnlyState(c, location, keys);
+  // The record goes last, so a teardown that stops halfway can run again.
+  const record = folderOf(prefix) + OWNERSHIP_FILE;
+  const state = keys.filter((key) => key !== record);
+  yield* c.remove(bucketName, state);
+  if (state.length) result.deleted.push(`oss://${bucketName}/ (${state.length} objects)`);
+  if (state.length < keys.length) yield* c.remove(bucketName, [record]);
   yield* optional(c.oss(bucketName, "DELETE")).pipe(
+    Effect.tapError(() =>
+      state.length < keys.length ? Effect.ignore(claim(c, bucketName, prefix)) : Effect.void,
+    ),
     Effect.catchIf(
       (e) => e instanceof AliyunConflictError,
       () =>
@@ -167,6 +216,7 @@ export const stateStoreStatus = Effect.fn("Aliyun.Alchemist.stateStoreStatus")(f
     store: "oss",
     location,
     exists: false,
+    owned: false,
     initialized: false,
     objects: 0,
     mutexes: 0,
@@ -175,14 +225,17 @@ export const stateStoreStatus = Effect.fn("Aliyun.Alchemist.stateStoreStatus")(f
     blockPublicAccess: false,
   };
   if (!bucket) return status;
-  const root = folder(prefix);
-  const keys = (yield* c.list(bucketName, root)).filter((key) => !key.startsWith(MUTEX_PREFIX));
+  const root = folderOf(prefix);
+  const keys = (yield* c.list(bucketName, root)).filter(
+    (key) => !key.startsWith(MUTEX_PREFIX) && key !== root + OWNERSHIP_FILE,
+  );
   const mutexes = yield* c.list(bucketName, MUTEX_PREFIX);
   const block = yield* optional(c.oss(bucketName, "GET", { publicAccessBlock: "" }));
   const algorithm = bucket.ServerSideEncryptionRule?.SSEAlgorithm;
   const report: StateStoreStatus = {
     ...status,
     exists: true,
+    owned: yield* isOwned(c, bucketName, prefix),
     initialized: keys.includes(root + STORE_FORMAT_FILE),
     objects: keys.length,
     mutexes: mutexes.length,

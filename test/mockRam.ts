@@ -1,5 +1,4 @@
-import { createHash, createHmac, randomUUID } from "node:crypto";
-import type { IncomingMessage } from "node:http";
+import { randomUUID } from "node:crypto";
 import { evaluateRamPolicy, type RamPolicyDocument } from "../src/RAM/index.ts";
 
 export const ACCOUNT = "123456";
@@ -30,6 +29,10 @@ export interface MockRole extends Holder {
   AssumeRolePolicyDocument: string;
   MaxSessionDuration: string;
 }
+export interface MockGroup extends Holder {
+  Comments: string;
+  members: Set<string>;
+}
 export interface MockPolicy {
   Description: string;
   versions: { VersionId: string; IsDefaultVersion: boolean; PolicyDocument: string }[];
@@ -56,6 +59,7 @@ const list = <T>(value: T | T[]) => (Array.isArray(value) ? value : [value]);
 export function mockRam(root: Identity, id: () => string) {
   const users = new Map<string, MockUser>();
   const roles = new Map<string, MockRole>();
+  const groups = new Map<string, MockGroup>();
   const policies = new Map<string, MockPolicy>();
   const system = new Map<string, RamPolicyDocument>();
   const sessions = new Map<string, Identity & { expires: number }>();
@@ -76,7 +80,7 @@ export function mockRam(root: Identity, id: () => string) {
     for (const { Principal } of trust.Statement)
       for (const arn of list(Principal.RAM ?? [])) {
         const user = /^acs:ram::123456:user\/(.+)$/.exec(arn)?.[1];
-        if (user && !users.has(user)) throw new RamError(400, "NoPermission.Principal");
+        if (user && !users.has(user)) throw new RamError(400, "MalformedPolicyDocument");
       }
   };
   const checkName = (name: string, pattern: RegExp) => {
@@ -90,9 +94,11 @@ export function mockRam(root: Identity, id: () => string) {
     const current = policies.get(name)?.versions.find((v) => v.IsDefaultVersion);
     return current && JSON.parse(current.PolicyDocument);
   };
-  /** Every permission policy attached to a user or role. */
+  /** Every permission policy attached to a user, group or role. */
   const documentsOf = (holder: Holder | undefined) =>
     [...(holder?.attached ?? [])].flatMap((key) => documentOf(key) ?? []);
+  const groupsOf = (userName: string) =>
+    [...groups].filter(([, group]) => group.members.has(userName));
   const startSession = (name: string, seconds = 3600) => {
     const session = {
       kind: "session" as const,
@@ -126,8 +132,12 @@ export function mockRam(root: Identity, id: () => string) {
   }
   function allows(identity: Identity, action: string, resource: string) {
     if (identity.kind === "account") return true;
-    const holder = identity.kind === "user" ? users.get(identity.name) : roles.get(identity.name);
-    return evaluateRamPolicy(documentsOf(holder), { action, resource }).allowed;
+    // A user also has what its groups may do.
+    const holders =
+      identity.kind === "user"
+        ? [users.get(identity.name), ...groupsOf(identity.name).map(([, group]) => group)]
+        : [roles.get(identity.name)];
+    return evaluateRamPolicy(holders.flatMap(documentsOf), { action, resource }).allowed;
   }
 
   function call(action: string, p: Form, caller: Identity): unknown {
@@ -152,10 +162,20 @@ export function mockRam(root: Identity, id: () => string) {
         },
       };
     };
-    const attachment = /^(Attach|Detach)PolicyTo|^DetachPolicyFrom/.test(action);
+    const groupView = (name: string) => {
+      const { id: GroupId, Comments } = get(groups, name, "Group");
+      return { Group: { GroupId, GroupName: name, Comments } };
+    };
+    const holderOf = (kind: string): Holder =>
+      kind === "Role"
+        ? get(roles, p.RoleName, kind)
+        : kind === "Group"
+          ? get(groups, p.GroupName, kind)
+          : get(users, p.UserName, "User");
+    const attachment = /^(?:AttachPolicyTo|DetachPolicyFrom)(Role|User|Group)$/.exec(action);
     if (attachment) {
-      const kind = action.endsWith("Role") ? "Role" : "User";
-      const holder = kind === "Role" ? get(roles, p.RoleName, kind) : get(users, p.UserName, kind);
+      const kind = attachment[1];
+      const holder = holderOf(kind);
       const key = p.PolicyType + ":" + p.PolicyName;
       if (action.startsWith("Attach")) {
         if (!documentOf(key)) throw missing("Policy");
@@ -255,22 +275,24 @@ export function mockRam(root: Identity, id: () => string) {
         const policy = get(policies, p.PolicyName, "Policy");
         const version = policy.versions.find((v) => v.VersionId === p.VersionId);
         if (!version) throw missing("Policy.Version");
-        if (version.IsDefaultVersion) throw conflict("DeleteConflict.PolicyVersion.Default");
+        if (version.IsDefaultVersion) throw conflict("DeleteConflict.Policy.Version.Default");
         policy.versions = policy.versions.filter((v) => v !== version);
         return {};
       }
       case "DeletePolicy": {
         const key = "Custom:" + p.PolicyName;
-        if ([...users.values(), ...roles.values()].some((h) => h.attached.has(key)))
-          throw conflict("DeleteConflict.Policy.Attachment");
+        for (const [kind, rows] of Object.entries({ Role: roles, User: users, Group: groups }))
+          if ([...rows.values()].some((holder: Holder) => holder.attached.has(key)))
+            throw conflict("DeleteConflict.Policy." + kind);
         if (get(policies, p.PolicyName, "Policy").versions.length > 1)
           throw conflict("DeleteConflict.Policy.Version");
         policies.delete(p.PolicyName);
         return {};
       }
       case "ListPoliciesForRole":
+      case "ListPoliciesForGroup":
       case "ListPoliciesForUser": {
-        const holder = p.RoleName ? get(roles, p.RoleName, "Role") : get(users, p.UserName, "User");
+        const holder = holderOf(action.slice("ListPoliciesFor".length));
         return {
           Policies: {
             Policy: [...holder.attached].map((key) => {
@@ -302,9 +324,62 @@ export function mockRam(root: Identity, id: () => string) {
         const user = get(users, p.UserName, "User");
         if (user.keys.size) throw conflict("DeleteConflict.User.AccessKey");
         if (user.attached.size) throw conflict("DeleteConflict.User.Policy");
+        if (groupsOf(p.UserName).length) throw conflict("DeleteConflict.User.Group");
         users.delete(p.UserName);
         return {};
       }
+      case "CreateGroup":
+        checkName(p.GroupName, /^[A-Za-z0-9._-]{1,64}$/);
+        created(groups, p.GroupName, "Group", {
+          id: id(),
+          attached: new Set<string>(),
+          Comments: p.Comments ?? "",
+          members: new Set<string>(),
+        });
+        return groupView(p.GroupName);
+      case "GetGroup":
+        return groupView(p.GroupName);
+      case "UpdateGroup": {
+        const group = get(groups, p.GroupName, "Group");
+        const name = p.NewGroupName ?? p.GroupName;
+        if (name !== p.GroupName) {
+          if (groups.has(name)) throw conflict("EntityAlreadyExists.Group");
+          groups.delete(p.GroupName);
+          groups.set(name, group);
+        }
+        group.Comments = p.NewComments ?? group.Comments;
+        return groupView(name);
+      }
+      case "DeleteGroup": {
+        const group = get(groups, p.GroupName, "Group");
+        if (group.members.size) throw conflict("DeleteConflict.Group.User");
+        if (group.attached.size) throw conflict("DeleteConflict.Group.Policy");
+        groups.delete(p.GroupName);
+        return {};
+      }
+      case "AddUserToGroup": {
+        get(users, p.UserName, "User");
+        const { members } = get(groups, p.GroupName, "Group");
+        if (members.has(p.UserName)) throw conflict("EntityAlreadyExists.User.Group");
+        members.add(p.UserName);
+        return {};
+      }
+      case "RemoveUserFromGroup":
+        get(users, p.UserName, "User");
+        if (!get(groups, p.GroupName, "Group").members.delete(p.UserName))
+          throw missing("User.Group");
+        return {};
+      case "ListGroupsForUser":
+        get(users, p.UserName, "User");
+        return {
+          Groups: {
+            Group: groupsOf(p.UserName).map(([GroupName, { id: GroupId, Comments }]) => ({
+              GroupId,
+              GroupName,
+              Comments,
+            })),
+          },
+        };
       case "CreateAccessKey": {
         const { keys } = get(users, p.UserName, "User");
         if (keys.size >= 2) throw conflict("LimitExceeded.User.AccessKey");
@@ -336,6 +411,7 @@ export function mockRam(root: Identity, id: () => string) {
   return {
     users,
     roles,
+    groups,
     policies,
     system,
     identify,
@@ -357,78 +433,3 @@ export function mockRam(root: Identity, id: () => string) {
   };
 }
 export type MockRam = ReturnType<typeof mockRam>;
-
-const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
-const mac = (key: string | Buffer, value: string) =>
-  createHmac("sha256", key).update(value).digest();
-/**
- * Check an OSS V4 signature from the raw request, in its header or its URL.
- * This is a second implementation on purpose: it shares no code with the signer.
- */
-export function verifyOss4(
-  req: IncomingMessage,
-  identify: (accessKeyId: string) => Identity | undefined,
-): { identity: Identity } | { error: string } {
-  const [path, search = ""] = (req.url ?? "").split("?");
-  const pairs = search.split("&").filter(Boolean);
-  const parameters = new Map(
-    pairs.map((pair) => {
-      const [name, value = ""] = pair.split("=");
-      return [name, decodeURIComponent(value)];
-    }),
-  );
-  const presigned = parameters.has("x-oss-signature");
-  const auth = req.headers.authorization ?? "";
-  const field = (name: string) => new RegExp(`${name}=([^,]+)`).exec(auth)?.[1] ?? "";
-  if (presigned ? auth : !auth.startsWith("OSS4-HMAC-SHA256 ")) return { error: "Unsigned" };
-  if (presigned && parameters.get("x-oss-signature-version") !== "OSS4-HMAC-SHA256")
-    return { error: "InvalidSignatureVersion" };
-  const credential = presigned ? (parameters.get("x-oss-credential") ?? "") : field("Credential");
-  const [accessKeyId, day, region, product, terminator] = credential.split("/");
-  if (region !== "cn-hongkong" || product !== "oss" || terminator !== "aliyun_v4_request")
-    return { error: "InvalidCredentialScope" };
-  const identity = identify(accessKeyId);
-  if (!identity) return { error: "InvalidAccessKeyId" };
-  const token = presigned
-    ? parameters.get("x-oss-security-token")
-    : req.headers["x-oss-security-token"];
-  if (token !== identity.token) return { error: "InvalidSecurityToken" };
-
-  const date = (presigned ? parameters.get("x-oss-date") : String(req.headers["x-oss-date"])) ?? "";
-  const at = Date.parse(
-    date.replace(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/, "$1-$2-$3T$4:$5:$6Z"),
-  );
-  const expires = Number(parameters.get("x-oss-expires"));
-  if (presigned && !(expires >= 1 && expires <= 604800)) return { error: "InvalidExpires" };
-  const age = Date.now() - at;
-  if (!date.startsWith(day) || (presigned ? age > expires * 1000 : Math.abs(age) > 900_000))
-    return { error: presigned ? "RequestExpired" : "RequestTimeTooSkewed" };
-
-  const additional = (
-    presigned ? (parameters.get("x-oss-additional-headers") ?? "") : field("AdditionalHeaders")
-  )
-    .split(";")
-    .filter(Boolean);
-  const signed = Object.keys(req.headers)
-    .filter(
-      (name) =>
-        name.startsWith("x-oss-") ||
-        ["content-type", "content-md5"].includes(name) ||
-        additional.includes(name),
-    )
-    .toSorted();
-  const query = pairs
-    .filter((pair) => !pair.startsWith("x-oss-signature="))
-    .map((pair) => (pair.endsWith("=") ? pair.slice(0, -1) : pair))
-    .toSorted((a, b) => (a.split("=")[0] < b.split("=")[0] ? -1 : 1))
-    .join("&");
-  const payload = presigned ? "UNSIGNED-PAYLOAD" : String(req.headers["x-oss-content-sha256"]);
-  const canonical = `${req.method}\n${path}\n${query}\n${signed.map((n) => `${n}:${String(req.headers[n]).trim()}\n`).join("")}\n${additional.join(";")}\n${payload}`;
-  const text = `OSS4-HMAC-SHA256\n${date}\n${day}/${region}/oss/aliyun_v4_request\n${hash(canonical)}`;
-  let key: string | Buffer = "aliyun_v4" + identity.secret;
-  for (const part of [day, region, "oss", "aliyun_v4_request"]) key = mac(key, part);
-  const signature = presigned ? parameters.get("x-oss-signature") : field("Signature");
-  return mac(key, text).toString("hex") === signature
-    ? { identity }
-    : { error: "SignatureDoesNotMatch" };
-}

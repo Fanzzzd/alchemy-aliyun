@@ -1,10 +1,11 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
-import { signAcs3Request } from "../src/Protocol/acs3.ts";
 import { Redacted } from "effect";
 import { z } from "zod";
+import { hostsOf, OPERATIONS, ossOperation, protocolProblems } from "../scripts/lib/official.mjs";
+import { verifyAcs3, verifyOss4 } from "../scripts/lib/wire.mjs";
 import { element as el, parseXml, many } from "../src/Protocol/xml.ts";
-import { ACCOUNT, mockRam, verifyOss4, type Identity } from "./mockRam.ts";
+import { ACCOUNT, mockRam, type Identity } from "./mockRam.ts";
 
 const scaling = z.strictObject({
   MinCapacity: z.number(),
@@ -19,29 +20,21 @@ const tagRequest = z.strictObject({
   Tag: labels,
 });
 const endpoint = "123456.cn-hongkong.fc.aliyuncs.com";
-const ramActions =
-  /^(Create|Get|Update|Delete)(Role|User|Policy|PolicyVersion|AccessKey|PolicyDescription)$|^(Attach|Detach)PolicyTo|^DetachPolicyFrom|^List(PolicyVersions|PoliciesFor(Role|User)|AccessKeys)$/;
-function route(action: string, vpcRegion: string) {
-  if (action === "AssumeRole") return ["2015-04-01", "sts.cn-hongkong.aliyuncs.com"];
-  if (ramActions.test(action)) return ["2015-05-01", "ram.aliyuncs.com"];
-  if (action === "GetCallerIdentity") return ["2015-04-01", "sts.cn-hongkong.aliyuncs.com"];
-  if (action.includes("SecurityGroup")) return ["2014-05-26", "ecs.cn-hongkong.aliyuncs.com"];
-  if (/Vpc|VSwitch/.test(action)) return ["2016-04-28", `vpc.${vpcRegion}.aliyuncs.com`];
-  if (/DBInstance|Database|Account|SecurityIps/.test(action))
-    return ["2014-08-15", "rds.aliyuncs.com"];
-  if (/DomainRecord|^DescribeDomains$/.test(action)) return ["2015-01-09", "alidns.aliyuncs.com"];
-  return ["2023-03-30", endpoint];
-}
+const REGION = "cn-hongkong";
 const json = z.record(z.string(), z.unknown());
 type Row = z.infer<typeof json>;
 type Form = Record<string, string>;
 type StoredObject = { bytes: Buffer; headers: Record<string, string> };
+/** A version without an object is a delete marker. */
+type Version = { id: string; object?: StoredObject };
 type Bucket = {
   config: Map<string, string>;
   /** Object bodies as text. Tests may read and change them. */
   objects: Map<string, string>;
   /** The exact bytes and settings of objects that were uploaded. */
   stored: Map<string, StoredObject>;
+  /** Every version of a key, oldest first, from the time the bucket keeps versions. */
+  versions: Map<string, Version[]>;
   versioning?: string;
   /** @default "oss-cn-hongkong" */
   location?: string;
@@ -53,7 +46,13 @@ const version = (s: string | Buffer) => '"' + createHash("md5").update(s).digest
 const LAST_MODIFIED = "2026-01-02T03:04:05.000Z";
 const storedHeader =
   /^(x-oss-meta-.+|content-type|cache-control|content-disposition|content-encoding)$/;
-function fail(res: ServerResponse, status: number, Code: string) {
+function fail(
+  res: ServerResponse,
+  status: number,
+  Code: string,
+  Message = "simulated failure",
+  AccessDeniedDetail?: Record<string, string>,
+) {
   if (res.req.method === "HEAD")
     res.setHeader(
       "x-oss-err",
@@ -62,10 +61,17 @@ function fail(res: ServerResponse, status: number, Code: string) {
       ),
     );
   res.writeHead(status);
-  res.end(JSON.stringify({ Code, RequestId: "mock", Message: "simulated failure" }));
+  res.end(JSON.stringify({ Code, RequestId: "mock", Message, AccessDeniedDetail }));
 }
 /** What a running function gets: its event and the account's permissions of its role. */
 type Handler = (event: Buffer) => { body: string; errorType?: string };
+/** An answer to give instead of the real one. */
+export interface Refusal {
+  status: number;
+  code: string;
+  message?: string;
+  detail?: Record<string, string>;
+}
 
 export async function mockAlibabaCloud() {
   const actions: string[] = [];
@@ -79,14 +85,7 @@ export async function mockAlibabaCloud() {
   const faults = new Map<
     string,
     // `undefined` lets one call through.
-    (
-      | number
-      | { status: number; code: string }
-      | "disconnect"
-      | "stall"
-      | "lostRelease"
-      | undefined
-    )[]
+    (number | Refusal | "disconnect" | "stall" | "lostRelease" | undefined)[]
   >();
   const stalled = Promise.withResolvers<void>();
   const objectActions: string[] = [];
@@ -137,9 +136,35 @@ export async function mockAlibabaCloud() {
       ? stored
       : { bytes: Buffer.from(text), headers: {} };
   };
-  const store = (b: Bucket, key: string, object: StoredObject) => {
-    b.objects.set(key, object.bytes.toString("utf8"));
-    b.stored.set(key, object);
+  const put = (b: Bucket, key: string, object: StoredObject | undefined) => {
+    if (object) {
+      b.objects.set(key, object.bytes.toString("utf8"));
+      b.stored.set(key, object);
+    } else {
+      b.objects.delete(key);
+      b.stored.delete(key);
+    }
+  };
+  /** Change the current object. A bucket that keeps versions answers with the ID of the new one. */
+  const store = (b: Bucket, key: string, object: StoredObject | undefined, res: ServerResponse) => {
+    put(b, key, object);
+    if (b.versioning !== "Enabled") return;
+    const version = { id: "version-" + id(), object };
+    b.versions.set(key, [...(b.versions.get(key) ?? []), version]);
+    res.setHeader("x-oss-version-id", version.id);
+    if (!object) res.setHeader("x-oss-delete-marker", "true");
+  };
+  const versionOf = (b: Bucket, key: string, versionId: string | undefined) =>
+    versionId === undefined
+      ? objectOf(b, key)
+      : b.versions.get(key)?.find((v) => v.id === versionId)?.object;
+  /** Delete the current object, or one version of it for good. */
+  const remove = (b: Bucket, key: string, versionId: string | undefined, res: ServerResponse) => {
+    if (versionId === undefined) return store(b, key, undefined, res);
+    const rest = (b.versions.get(key) ?? []).filter((v) => v.id !== versionId);
+    if (rest.length) b.versions.set(key, rest);
+    else b.versions.delete(key);
+    put(b, key, rest.at(-1)?.object);
   };
   function oss(
     req: IncomingMessage,
@@ -154,27 +179,23 @@ export async function mockAlibabaCloud() {
       query = url.searchParams,
       sub = [...query.keys()][0] ?? "";
     const b = buckets.get(bucket),
-      method = req.method;
+      method = req.method ?? "";
     const arn = (name: string, path = "") =>
       `acs:oss:oss-cn-hongkong:${ACCOUNT}:${name}${path && "/" + path}`;
-    const may = (action: string, resource = arn(bucket, key)) =>
-      allowed(identity, "oss:" + action, resource);
-    const copySource = /^\/([^/]+)\/([^?]+)/.exec(String(req.headers["x-oss-copy-source"] ?? ""));
-    const source = copySource && {
-      bucket: copySource[1],
-      key: decodeURIComponent(copySource[2]),
-    };
-    const operation = key
-      ? { GET: "GetObject", HEAD: "GetObject", PUT: "PutObject", DELETE: "DeleteObject" }[
-          String(method)
-        ]
-      : query.has("list-type")
-        ? "ListObjects"
-        : sub === "delete"
-          ? undefined
-          : `${method}Bucket:${sub}`;
-    if (operation && !may(operation)) return fail(res, 403, "AccessDenied");
-    if (source && !may("GetObject", arn(source.bucket, source.key)))
+    const deleted =
+      !key && query.has("delete")
+        ? z
+            .object({
+              Delete: z.object({
+                Object: many(z.object({ Key: z.string(), VersionId: z.string().optional() })),
+              }),
+            })
+            .parse(parseXml(body)).Delete.Object
+        : [];
+    const headers = req.headers;
+    const request = ossOperation({ method, bucket, key, query, headers, deleted });
+    const { versionId, copyFrom: source } = request;
+    if (!request.needs.every((n) => allowed(identity, n.action, arn(n.bucket, n.key))))
       return fail(res, 403, "AccessDenied");
     if (!b) {
       if (method !== "PUT" || key || sub) return fail(res, 404, "NoSuchBucket");
@@ -190,6 +211,7 @@ export async function mockAlibabaCloud() {
         config: new Map(),
         objects: new Map(),
         stored: new Map(),
+        versions: new Map(),
         acl: "private",
         storage: data.StorageClass,
         redundancy: data.DataRedundancyType,
@@ -208,21 +230,22 @@ export async function mockAlibabaCloud() {
         b.objects.set(key, "another writer");
         return fail(res, 503, "ServiceUnavailable");
       }
-      if (typeof fault === "object") return fail(res, fault.status, fault.code);
+      if (typeof fault === "object")
+        return fail(res, fault.status, fault.code, fault.message, fault.detail);
       if (typeof fault === "number") return fail(res, fault, "ServiceUnavailable");
-      const current = b.objects.get(key);
+      const present = b.objects.get(key);
       const match = req.headers["if-match"];
       if (
         !settings.ignoreConditions &&
         match &&
-        (current === undefined || match !== version(current))
+        (present === undefined || match !== version(present))
       )
         return fail(res, 412, "PreconditionFailed");
       if (method === "PUT") {
         if (
           !settings.ignoreConditions &&
           !b.versioning &&
-          current !== undefined &&
+          present !== undefined &&
           req.headers["x-oss-forbid-overwrite"] === "true"
         )
           return fail(res, 409, "FileAlreadyExists");
@@ -233,13 +256,11 @@ export async function mockAlibabaCloud() {
         );
         if (source) {
           const from = buckets.get(source.bucket);
-          const original = from && objectOf(from, source.key);
+          const original = from && versionOf(from, source.key, source.versionId);
           if (!original) return fail(res, 404, "NoSuchKey");
           const replace = req.headers["x-oss-metadata-directive"] === "REPLACE";
-          store(b, key, {
-            bytes: original.bytes,
-            headers: replace ? headers : original.headers,
-          });
+          const copy = { bytes: original.bytes, headers: replace ? headers : original.headers };
+          store(b, key, copy, res);
           return res.end(
             "<CopyObjectResult>" +
               el("ETag", version(original.bytes)) +
@@ -247,21 +268,22 @@ export async function mockAlibabaCloud() {
               "</CopyObjectResult>",
           );
         }
-        store(b, key, { bytes, headers });
+        store(b, key, { bytes, headers }, res);
         res.setHeader("ETag", version(bytes));
         return res.end();
       }
       if (method === "DELETE") {
-        b.objects.delete(key);
-        b.stored.delete(key);
+        remove(b, key, versionId, res);
         return res.end();
       }
-      const object = objectOf(b, key);
-      // OSS hides a missing key from a caller that may not list the bucket.
+      const object = versionOf(b, key, versionId);
+      // OSS may hide a missing key from a caller that may not list the bucket.
       if (!object)
-        return may("ListObjects", arn(bucket))
-          ? fail(res, 404, "NoSuchKey")
+        return allowed(identity, "oss:ListObjects", arn(bucket))
+          ? fail(res, 404, versionId ? "NoSuchVersion" : "NoSuchKey")
           : fail(res, 403, "AccessDenied");
+      const current = b.versions.get(key)?.at(-1)?.id;
+      if (versionId ?? current) res.setHeader("x-oss-version-id", versionId ?? String(current));
       for (const [name, value] of Object.entries(object.headers)) res.setHeader(name, value);
       for (const name of ["content-type", "content-disposition", "cache-control"]) {
         const override = query.get("response-" + name);
@@ -317,26 +339,15 @@ export async function mockAlibabaCloud() {
       );
     }
     if (sub === "delete") {
-      const list = z
-        .object({
-          Delete: z.object({ Object: many(z.object({ Key: z.string() })) }),
-        })
-        .parse(parseXml(body));
-      if (!list.Delete.Object.every(({ Key }) => may("DeleteObject", arn(bucket, Key))))
-        return fail(res, 403, "AccessDenied");
-      return res.end(
-        "<DeleteResult>" +
-          list.Delete.Object.map(({ Key }) => {
-            b.objects.delete(Key);
-            b.stored.delete(Key);
-            return "<Deleted>" + el("Key", Key) + "</Deleted>";
-          }).join("") +
-          "</DeleteResult>",
-      );
+      const rows = deleted.map(({ Key, VersionId }) => {
+        remove(b, Key, VersionId, res);
+        return "<Deleted>" + el("Key", Key) + el("VersionId", VersionId) + "</Deleted>";
+      });
+      return res.end("<DeleteResult>" + rows.join("") + "</DeleteResult>");
     }
     if (method === "DELETE") {
       if (sub) b.config.delete(sub);
-      else if (b.objects.size) return fail(res, 409, "BucketNotEmpty");
+      else if (b.objects.size || b.versions.size) return fail(res, 409, "BucketNotEmpty");
       else buckets.delete(bucket);
       return res.end();
     }
@@ -821,59 +832,46 @@ export async function mockAlibabaCloud() {
         req.socket.destroy();
         return;
       }
-      if (typeof fault === "object") return fail(res, fault.status, fault.code);
+      if (typeof fault === "object")
+        return fail(res, fault.status, fault.code, fault.message, fault.detail);
       if (typeof fault === "number")
         return fail(
           res,
           fault,
           fault === 429 ? "Throttling.Test" : fault >= 500 ? "ServiceUnavailable" : "BadRequest",
         );
+      const [path, search = ""] = (req.url ?? "/").split("?");
+      const method = req.method ?? "";
+      const wire = { method, host: "", path, search, headers: req.headers, body: bytes };
       if (action === "OSS") {
-        const signer = verifyOss4(req, ram.identify);
-        if ("error" in signer) return fail(res, 403, signer.error);
+        const checked = verifyOss4(wire, REGION, ram.identify);
+        if ("error" in checked) return fail(res, 403, checked.error);
         const md5 = req.headers["content-md5"];
         if (md5 && md5 !== createHash("md5").update(bytes).digest("base64"))
           return fail(res, 400, "InvalidDigest");
-        return oss(req, res, url, bytes, signer.identity);
+        return oss(req, res, url, bytes, checked.signer);
       }
-      const authorization = /^ACS3-HMAC-SHA256 Credential=([^,]+),/.exec(
-        req.headers.authorization ?? "",
+      const service = OPERATIONS.get(action)?.service;
+      if (!service) return fail(res, 400, "UndocumentedOperation");
+      const region = service === "vpc" ? settings.vpcRegion : REGION;
+      // Every request arrives at this server. Its signature says which host it was meant for.
+      const [host] = hostsOf(service, region, ACCOUNT);
+      const [problem] = protocolProblems(
+        { method, host, path, headers: req.headers },
+        { region, account: ACCOUNT },
       );
-      if (!authorization) return fail(res, 403, "Unsigned");
-      if (req.headers["x-acs-content-sha256"] !== createHash("sha256").update(bytes).digest("hex"))
-        return fail(res, 403, "PayloadMismatch");
-      const identity = ram.identify(authorization[1]);
-      if (!identity) return fail(res, 404, "InvalidAccessKeyId.NotFound");
-      const [apiVersion, host] = route(action, settings.vpcRegion);
-      if (req.headers["x-acs-version"] !== apiVersion) return fail(res, 400, "InvalidVersion");
-      const method = z.enum(["GET", "POST", "PUT", "DELETE"]).parse(req.method);
+      if (problem) return fail(res, 400, "InvalidProtocol", problem);
       const token = req.headers["x-acs-security-token"];
-      // The deployer may add a token to the account's key. Every other caller has exactly one.
-      if (identity.kind !== "account" && token !== identity.token)
-        return fail(res, 403, "InvalidSecurityToken");
-      const signature = signAcs3Request({
-        accessKeyId: identity.accessKeyId,
-        accessKeySecret: Redacted.make(identity.secret),
-        method,
-        host,
-        action,
-        version: apiVersion,
-        nonce: String(req.headers["x-acs-signature-nonce"]),
-        date: new Date(String(req.headers["x-acs-date"])),
-        body: bytes,
-        path: decodeURIComponent(url.pathname),
-        query: Object.fromEntries(url.searchParams),
-        headers: req.headers["content-type"]
-          ? { "content-type": req.headers["content-type"] }
-          : undefined,
-        securityToken: typeof token === "string" ? Redacted.make(token) : undefined,
+      const checked = verifyAcs3({ ...wire, host }, (accessKeyId) => {
+        const known = ram.identify(accessKeyId);
+        // The deployer may add a token to the account's key. Every other caller has exactly one.
+        return known?.kind === "account" && token ? { ...known, token: String(token) } : known;
       });
-      if (signature.headers.authorization !== req.headers.authorization)
-        return fail(res, 403, "SignatureDoesNotMatch");
-      if (apiVersion !== "2023-03-30" && (url.pathname !== "/" || method !== "POST"))
-        return fail(res, 400, "InvalidRpc");
+      if ("error" in checked)
+        return fail(res, checked.error.endsWith(".NotFound") ? 404 : 403, checked.error);
+      const identity = checked.signer;
       const body = bytes.toString("utf8");
-      if (apiVersion === "2023-03-30") {
+      if (service === "fc") {
         const name = functionOf(url.pathname)?.name ?? "*";
         const arn = `acs:fc:cn-hongkong:${ACCOUNT}:functions/${name}`;
         if (!allowed(identity, "fc:" + action, arn)) return fail(res, 403, "AccessDenied");
@@ -881,7 +879,6 @@ export async function mockAlibabaCloud() {
         return roa(action, url, body ? json.parse(JSON.parse(body)) : {}, res, method);
       }
       const form = Object.fromEntries(new URLSearchParams(body));
-      const service = host.split(".")[0];
       const resource = action === "AssumeRole" ? form.RoleArn : `acs:${service}:*:${ACCOUNT}:*`;
       if (action !== "GetCallerIdentity" && !allowed(identity, service + ":" + action, resource))
         return fail(res, 403, "NoPermission");

@@ -2,6 +2,7 @@ export * from "./AuthProvider.js";
 export * from "./Environment.js";
 export * from "./Region.js";
 export * from "./Errors.js";
+export { PropagationRetry, type PropagationPolicy } from "./Propagation.js";
 export * from "./Providers.js";
 export * from "./StateStore/State.js";
 export * as Alchemist from "./Alchemist/index.js";

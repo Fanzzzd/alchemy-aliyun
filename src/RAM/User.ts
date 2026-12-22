@@ -2,11 +2,11 @@ import { Unowned } from "alchemy/AdoptPolicy";
 import { Resource } from "alchemy/Resource";
 import { Effect } from "effect";
 import { z } from "zod";
-import { invalid } from "../Errors.js";
 import { optional, physical, provider, replacement } from "../Lifecycle.js";
+import { readBack } from "../Propagation.js";
 import type { Client } from "../Protocol/client.js";
 import { ramArn } from "../Arn.js";
-import { checkName } from "./api.js";
+import { checkName, detached } from "./api.js";
 
 export interface UserProps {
   /** 1 to 64 letters, digits, `.`, `_` or `-`. Changing it replaces the user. @default generated */
@@ -80,12 +80,15 @@ export const userProvider = provider(User, (client) => ({
           { UserName: userName, DisplayName: displayName, Comments: comments },
           z.unknown(),
         );
-      return (yield* get(c, userName)) ?? (yield* invalid("RAM user missing after write"));
+      return yield* readBack(c, "RAM user " + userName, get(c, userName));
     }),
   delete: ({ output }) =>
     client().pipe(
       Effect.flatMap((c) =>
-        optional(c.rpc("ram", "DeleteUser", { UserName: output.userName }, z.unknown())),
+        detached(
+          c,
+          optional(c.rpc("ram", "DeleteUser", { UserName: output.userName }, z.unknown())),
+        ),
       ),
       Effect.asVoid,
     ),

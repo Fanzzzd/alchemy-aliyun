@@ -9,7 +9,6 @@ const { AliyunBindings, AliyunEnvironment, FC, OSS, RAM } = Aliyun;
 const uploads = { bucketName: "uploads-test" };
 const readUploads = [
   { Effect: "Allow", Action: ["oss:GetObject"], Resource: ["acs:oss:*:*:uploads-test/*"] },
-  { Effect: "Allow", Action: ["oss:ListObjects"], Resource: ["acs:oss:*:*:uploads-test"] },
 ];
 const get = (bucket: Aliyun.OSS.BucketRef, key: string) =>
   Effect.gen(function* () {
@@ -72,7 +71,6 @@ describe("Bind on a host that runs as a RAM role", () => {
       expect(w.grantsOf("app").flatMap((s) => s.Action)).toEqual([
         "oss:GetObject",
         "oss:PutObject",
-        "oss:ListObjects",
       ]);
       expect(ramOf(w)).toEqual({ users: 0, roles: 1, policies: 1 });
       bound = ["write"];

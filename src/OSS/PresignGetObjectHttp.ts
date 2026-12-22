@@ -7,6 +7,7 @@ export const PresignGetObjectHttp = Layer.effect(
   makeBucketHttpBinding({
     tag: "Aliyun.OSS.PresignGetObject",
     grants: [{ action: "oss:GetObject", on: "objects" }],
+    optional: { versioned: [{ action: "oss:GetObjectVersion", on: "objects" }] },
     call: (c, bucket, request: PresignGetObjectRequest) =>
       c
         .presign({

@@ -127,6 +127,93 @@ describe("RAM resources", () => {
     }),
   );
   it(
+    "manage a group, its members and its policies",
+    inCloud(async (w) => {
+      let revision = 1;
+      const stack = Effect.gen(function* () {
+        const later = revision >= 2;
+        const policy = yield* RAM.Policy("Policy", { policyName: "read", document: read("one") });
+        const user = yield* RAM.User("User", { userName: "robot" });
+        const group = yield* RAM.Group("Group", {
+          groupName: revision >= 3 ? "auditors" : undefined,
+          comments: later ? "Reads reports" : undefined,
+        });
+        yield* RAM.GroupMembership("Member", {
+          groupName: group.groupName,
+          userName: user.userName,
+        });
+        yield* RAM.GroupPolicyAttachment("GroupPolicy", {
+          groupName: group.groupName,
+          policyName: policy.policyName,
+        });
+        yield* RAM.GroupPolicyAttachment("GroupSystem", {
+          groupName: group.groupName,
+          policyName: "AliyunLogReadOnlyAccess",
+          policyType: "System",
+        });
+        yield* RAM.AccessKey("Key", { userName: user.userName });
+        return group;
+      });
+      w.cloud.ram.system.set("AliyunLogReadOnlyAccess", read("system"));
+      const { groups, users } = w.cloud.ram;
+      const first = await w.deploy(stack);
+      expect(first.summary.create).toBe(7);
+      const [[name, group]] = groups;
+      expect(first.outputs).toMatchObject({
+        groupId: group.id,
+        groupName: expect.stringMatching(/^world-group-test-/),
+        comments: "",
+      });
+      expect([...group.members]).toEqual(["robot"]);
+      expect([...group.attached].toSorted()).toEqual([
+        "Custom:read",
+        "System:AliyunLogReadOnlyAccess",
+      ]);
+      expect(users.get("robot")?.attached.size).toBe(0);
+      // The user may do what the group may, and nothing else.
+      const [[accessKeyId, { secret }]] = users.get("robot")?.keys ?? [];
+      const asRobot = (bucketName: string) =>
+        w.runWith(
+          {
+            ALIBABA_CLOUD_ACCESS_KEY_ID: accessKeyId,
+            ALIBABA_CLOUD_ACCESS_KEY_SECRET: secret,
+            ALIBABA_CLOUD_ENDPOINT_OVERRIDE: w.cloud.credentials.endpointOverride,
+          },
+          Effect.gen(function* () {
+            const head = yield* Aliyun.OSS.HeadObject({ bucketName });
+            return yield* Effect.flip(head({ key: "a" }));
+          }),
+        );
+      expect(await asRobot("one")).toMatchObject({ code: "NoSuchBucket" });
+      expect(await asRobot("two")).toMatchObject({ code: "AccessDenied" });
+
+      expect((await w.deploy(stack)).summary).toMatchObject({ noop: 7 });
+      const drifted = async () =>
+        (await w.drift(stack)).resources
+          .filter((r) => r.status !== "in-sync")
+          .map((r) => r.logicalId)
+          .toSorted();
+      expect(await drifted()).toEqual([]);
+      group.Comments = "edited";
+      group.members.clear();
+      group.attached.delete("Custom:read");
+      expect(await drifted()).toEqual(["Group", "GroupPolicy", "Member"]);
+      group.members.add("robot");
+      group.attached.add("Custom:read");
+
+      revision = 2;
+      expect((await w.deploy(stack)).summary).toMatchObject({ update: 1, noop: 6 });
+      expect(groups.get(name)?.Comments).toBe("Reads reports");
+      revision = 3;
+      expect((await w.deploy(stack)).summary).toMatchObject({ replace: 4 });
+      expect([...groups.keys()]).toEqual(["auditors"]);
+      expect([...(groups.get("auditors")?.members ?? [])]).toEqual(["robot"]);
+      expect(groups.get("auditors")?.attached.size).toBe(2);
+      await w.destroy(stack);
+      expect(groups.size + users.size + w.cloud.ram.policies.size).toBe(0);
+    }),
+  );
+  it(
     "prune the oldest version of a policy when RAM's limit of five is reached",
     inCloud(async (w) => {
       let bucket = 0;
@@ -178,6 +265,7 @@ describe("RAM resources", () => {
       const cases: [RegExp, Resources][] = [
         [/Invalid RAM role name/, RAM.Role("A", { roleName: "a_b", trustService })],
         [/Invalid RAM user name/, RAM.User("B", { userName: "a b" })],
+        [/Invalid RAM group name/, RAM.Group("G", { groupName: "a b" })],
         [/Invalid RAM policy name/, RAM.Policy("C", { policyName: "a_b", document: read("a") })],
         [/either assumeRolePolicyDocument or trustService/, RAM.Role("D", {} as never)],
         [
@@ -210,10 +298,11 @@ describe("RAM resources", () => {
   it(
     "finish a create that failed halfway on the next deploy",
     inCloud(async (w) => {
-      const { users, roles, policies } = w.cloud.ram;
+      const { users, groups, roles, policies } = w.cloud.ram;
       // One at a time, since a failure interrupts whatever deploys beside it.
       const cases: [string, Resources, ReadonlyMap<string, unknown>][] = [
         ["GetUser", RAM.User("User", { comments: "robot" }), users],
+        ["GetGroup", RAM.Group("Group", { comments: "robots" }), groups],
         ["GetRole", RAM.Role("Role", { trustService: "fc.aliyuncs.com" }), roles],
         ["GetPolicy", RAM.Policy("Policy", { document: read("a") }), policies],
       ];

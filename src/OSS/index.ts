@@ -20,5 +20,5 @@ export * from "./PresignGetObjectHttp.js";
 export * from "./PresignPutObject.js";
 export * from "./PresignPutObjectHttp.js";
 export * from "./bindings.js";
-export type { BucketRef, BucketTarget } from "./BindingHttp.js";
+export type { BucketRef, BucketTarget, ListingOption, VersionedOption } from "./BindingHttp.js";
 export type { ObjectInfo, ObjectSettings } from "./object.js";

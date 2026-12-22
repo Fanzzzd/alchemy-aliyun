@@ -1,7 +1,7 @@
 // What the audits share: reading the repository and reporting problems. Every
 // audit is a function from text to a list of problems, so a test can hand it a
 // changed copy of the repository and see it fail.
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -42,10 +42,26 @@ export function exportProblem(exports, subpath, target) {
       return `package.json#exports["${subpath}"].${condition} is ${entry[condition]}, expected ${path}`;
 }
 
-/** Run an audit as a command: print what it found and exit with 1 when that is a problem. */
+/** Source files whose build is missing or older. An audit of such a build would prove nothing. */
+const unbuilt = () =>
+  Object.keys(readTree("src", ".ts")).filter((path) => {
+    const built = resolve(repoRoot, path.replace(/^src/, "dist").replace(/\.ts$/, ".js"));
+    return (
+      !existsSync(built) || statSync(built).mtimeMs < statSync(resolve(repoRoot, path)).mtimeMs
+    );
+  });
+/**
+ * Run an audit as a command: print what it found and exit with 1 when that is a
+ * problem. Node resolves links in `meta.url` but not in `argv`, so compare real
+ * paths, or a linked checkout would skip the audit and succeed.
+ */
 export async function main(meta, name, audit) {
-  if (!process.argv[1] || pathToFileURL(process.argv[1]).href !== meta.url) return;
-  const { problems, summary } = await audit();
+  const script = process.argv[1];
+  if (!script || pathToFileURL(realpathSync(script)).href !== meta.url) return;
+  const stale = unbuilt();
+  const { problems, summary } = stale.length
+    ? { problems: stale.map((path) => `${path} changed after the build. Run \`pnpm build\` first`) }
+    : await audit();
   if (problems.length) {
     console.error(`${name}: ${problems.length} problem(s):\n  ${problems.join("\n  ")}`);
     process.exit(1);

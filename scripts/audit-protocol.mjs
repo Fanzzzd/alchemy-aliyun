@@ -1,16 +1,25 @@
-// Checks the parts of the package that a type check does not see:
+// Checks what the package puts on the wire, and the parts that a type check
+// does not see:
 //
+// - the built package sends every operation it has to a fake `fetch`, and each
+//   request must have the host, API version, method, path and signature that
+//   Alibaba Cloud documents. scripts/lib/official.mjs has the documentation and
+//   scripts/lib/wire.mjs a signature check of its own, both independent of src/;
+// - every operation that src/ names is among those requests. A call whose
+//   operation is not a plain literal is a problem, because nobody could tell;
+// - only the client signs requests;
 // - src/ has explicit `.js` in every relative import, and the file exists;
-// - every signed RPC and ROA service in src/Region.ts has a doc comment, and its
-//   host and API version are the ones Alibaba Cloud documents;
+// - every host in src/Region.ts has a doc comment and is a documented one;
 // - no exported signature contains `any`;
 // - every package subpath has code and types in dist/, and the only runtime
 //   dependencies are the two the package allows. It talks to Alibaba Cloud
 //   without an Alibaba Cloud SDK.
 //
-// It reads dist/, so run the build first.
+// It runs dist/, so run the build first.
 import { existsSync } from "node:fs";
 import { posix, resolve } from "node:path";
+import { captureRequests, identify } from "./lib/capture.mjs";
+import { hostsOf, OPERATIONS, ossOperation, protocolProblems } from "./lib/official.mjs";
 import {
   importBuilt,
   lineOf,
@@ -20,32 +29,19 @@ import {
   repoRoot,
   withoutComments,
 } from "./lib/repository.mjs";
+import { bare, keyOf, lineAt, parse, pathOf, stringOf, walk } from "./lib/syntax.mjs";
+import { verifyAcs3, verifyOss4 } from "./lib/wire.mjs";
 
-/**
- * Hosts and API versions as documented on 2026-12-22. `hosts` are templates;
- * `{region}` and `{account}` stand for one label. RPC hosts come from
- * `https://api.aliyun.com/meta/v1/products/<product>/endpoints.json`, and the
- * account host of FC from `https://help.aliyun.com/en/functioncompute/fc-endpoints`.
- */
-const DOCUMENTED = {
-  alidns: { product: "Alidns", version: "2015-01-09", hosts: ["alidns.aliyuncs.com"] },
-  ecs: { product: "Ecs", version: "2014-05-26", hosts: ["ecs.{region}.aliyuncs.com"] },
-  fc: { product: "FC", version: "2023-03-30", hosts: ["{account}.{region}.fc.aliyuncs.com"] },
-  ram: { product: "Ram", version: "2015-05-01", hosts: ["ram.aliyuncs.com"] },
-  rds: {
-    product: "Rds",
-    version: "2014-08-15",
-    hosts: ["rds.aliyuncs.com", "rds.{region}.aliyuncs.com"],
-  },
-  sts: { product: "Sts", version: "2015-04-01", hosts: ["sts.{region}.aliyuncs.com"] },
-  vpc: { product: "Vpc", version: "2016-04-28", hosts: ["vpc.{region}.aliyuncs.com"] },
-};
-/** OSS signs with OSS4-HMAC-SHA256 and has no API version. */
-const OSS_HOST = "oss-{region}.aliyuncs.com";
 const DEPENDENCIES = ["fast-xml-parser", "zod"];
 const REGION = "cn-hongkong";
 const ACCOUNT = "123456";
 const SPECIFIER = /\b(?:from|import)\s*\(?\s*["'](\.[^"']*)["']/g;
+const CLIENT = "src/Protocol/client.ts";
+/** Methods of the client that send an operation, and where its name is among the arguments. */
+const SENDERS = { rpc: 1, fc: 0, fcRaw: 0 };
+/** Objects with a field of the same name that is not a method of the client. */
+const NOT_CLIENTS = new Set(["endpointHost", "version"]);
+const SIGNERS = new Set(["signAcs3Request", "signOss4Request", "presignOss4Url"]);
 
 function importProblems(files) {
   const problems = [];
@@ -64,36 +60,103 @@ function importProblems(files) {
 function hostProblems(files, endpointHost) {
   const problems = [];
   const region = files["src/Region.ts"] ?? "";
-  const versions = Object.fromEntries(
-    [
-      ...(/\bconst version = \{([^}]*)\}/
-        .exec(withoutComments(files["src/Protocol/client.ts"] ?? ""))?.[1]
-        .matchAll(/(\w+):\s*"([^"]+)"/g) ?? []),
-    ].map(([, service, version]) => [service, version]),
-  );
-  for (const service of new Set([...Object.keys(endpointHost), ...Object.keys(versions)])) {
-    const build = endpointHost[service];
-    if (!build) {
-      problems.push(`src/Region.ts has no host for ${service}`);
-      continue;
-    }
+  for (const [service, build] of Object.entries(endpointHost)) {
     if (!new RegExp(`\\*/\\s*\\n\\s*${service}: \\(`).test(region))
       problems.push(`src/Region.ts: the ${service} host has no doc comment`);
     const host = service === "fc" ? build(ACCOUNT, REGION) : build(REGION);
-    const documented = service === "oss" ? { hosts: [OSS_HOST] } : DOCUMENTED[service];
-    if (!documented) {
-      problems.push(`${service} (${host}) is not in the documented hosts of this audit`);
-      continue;
-    }
-    const hosts = documented.hosts.map((h) =>
-      h.replace("{region}", REGION).replace("{account}", ACCOUNT),
-    );
-    if (!hosts.includes(host))
+    const hosts = hostsOf(service, REGION, ACCOUNT);
+    if (!hosts) problems.push(`${service} (${host}) is not in scripts/lib/official.mjs`);
+    else if (!hosts.includes(host))
       problems.push(`src/Region.ts: ${service} is ${host}, documented as ${hosts.join(" or ")}`);
-    if (versions[service] !== documented.version)
-      problems.push(
-        `src/Protocol/client.ts: ${service} uses API version ${versions[service]}, documented as ${documented.version}`,
-      );
+  }
+  return problems;
+}
+
+/** Every value an expression can have, when all of them are plain strings. */
+function choices(node) {
+  const value = bare(node);
+  if (value?.type !== "ConditionalExpression") {
+    const text = stringOf(value);
+    return text === undefined ? undefined : [text];
+  }
+  const [yes, no] = [choices(value.consequent), choices(value.alternate)];
+  return yes && no && [...yes, ...no];
+}
+/**
+ * The operations that src/ names.
+ * @param {Record<string, string>} files
+ * @returns {{ operations: { service: string, action: string, at: string }[], problems: string[] }}
+ */
+export function operationsIn(files) {
+  const operations = [],
+    problems = [];
+  for (const [path, text] of Object.entries(files))
+    walk(parse(text), (node, ancestors) => {
+      const at = `${path}:${lineAt(text, node)}`;
+      const parent = ancestors.at(-1);
+      if (node.type === "CallExpression") {
+        const callee = pathOf(node.callee) ?? "";
+        const [sender, ...owner] = callee.split(".").toReversed();
+        if (SIGNERS.has(sender) && path !== CLIENT)
+          problems.push(`${at} signs a request outside ${CLIENT}`);
+        // The object in front may be any expression, such as `(yield* client()).rpc`.
+        const member = bare(node.callee);
+        const name = sender || (member?.type === "MemberExpression" && member.property.name);
+        if (!Object.hasOwn(SENDERS, name) || NOT_CLIENTS.has(owner[0])) return;
+        const position = SENDERS[name];
+        const services = position ? choices(node.arguments[0]) : ["fc"];
+        const actions = choices(node.arguments[position]);
+        if (!services || !actions)
+          return void problems.push(`${at} sends an operation this audit cannot read`);
+        for (const service of services)
+          for (const action of actions) operations.push({ service, action, at });
+        return;
+      }
+      // A client method that is passed around could be called with anything.
+      const taken =
+        node.type === "MemberExpression"
+          ? node.computed
+            ? stringOf(node.property)
+            : bare(parent)?.callee === node || NOT_CLIENTS.has(pathOf(node.object))
+              ? undefined
+              : node.property.name
+          : node.type === "Property" && parent.type === "ObjectPattern"
+            ? keyOf(node)
+            : undefined;
+      if (taken !== undefined && Object.hasOwn(SENDERS, taken))
+        problems.push(`${at} takes \`${taken}\` off the client, which hides what it sends`);
+    });
+  return { operations, problems };
+}
+
+/** What is wrong with a captured request. */
+function requestProblems(request) {
+  const { from, protocol, method, host, path, headers, region, account } = request;
+  const where = `${from} in ${region}`;
+  const problems = [];
+  if (protocol !== "https:") problems.push(`${where} is sent over ${protocol}`);
+  if (headers["x-acs-action"]) {
+    problems.push(...protocolProblems(request, { region, account }));
+    const { error } = verifyAcs3(request, identify);
+    if (error) problems.push(`${where} is not signed as documented: ${error}`);
+    return problems;
+  }
+  const [endpoint] = hostsOf("oss", region, account);
+  const bucket = host.slice(0, -endpoint.length - 1);
+  if (host !== `${bucket}.${endpoint}` || !/^[a-z0-9-]+$/.test(bucket))
+    return [...problems, `${where} goes to ${host}, documented as <bucket>.${endpoint}`];
+  const { error } = verifyOss4({ ...request, path: `/${bucket}${path}` }, region, identify);
+  if (error) problems.push(`${where} is not signed as documented: ${error}`);
+  try {
+    ossOperation({
+      method,
+      bucket,
+      key: decodeURIComponent(path.slice(1)),
+      query: new URLSearchParams(request.search),
+      headers,
+    });
+  } catch (cause) {
+    problems.push(`${where}: ${cause.message}`);
   }
   return problems;
 }
@@ -105,49 +168,68 @@ function hostProblems(files, endpointHost) {
  *   manifest: { exports: Record<string, unknown>, dependencies?: Record<string, string> },
  *   endpointHost: Record<string, (...args: string[]) => string>,
  *   exists: (path: string) => boolean,
+ *   captured: { requests: import("./lib/capture.mjs").Captured[], problems: string[] },
  * }} repository
  */
-export function auditProtocol({ files, declarations, manifest, endpointHost, exists }) {
-  const problems = [...importProblems(files), ...hostProblems(files, endpointHost)];
+export function auditProtocol({ files, declarations, manifest, endpointHost, exists, captured }) {
+  const { operations, problems: unreadable } = operationsIn(files);
+  const problems = [
+    ...importProblems(files),
+    ...hostProblems(files, endpointHost),
+    ...unreadable,
+    ...captured.problems,
+    ...captured.requests.flatMap(requestProblems),
+  ];
+  const sent = new Set(captured.requests.flatMap(({ headers }) => headers["x-acs-action"] ?? []));
+  for (const { service, action, at } of operations) {
+    const documented = OPERATIONS.get(action);
+    if (documented?.service !== service)
+      problems.push(`${at} sends ${action}, which scripts/lib/official.mjs has not for ${service}`);
+    else if (!sent.has(action)) problems.push(`${at} sends ${action}, which was not captured`);
+  }
+  // One mistake in the client shows in every request.
+  const unique = [...new Set(problems)];
+
   for (const [path, original] of Object.entries(declarations)) {
     const text = withoutComments(original);
     for (const { index } of text.matchAll(/\bany\b/g))
-      problems.push(`${path}:${lineOf(text, index)} has \`any\` in an exported signature`);
+      unique.push(`${path}:${lineOf(text, index)} has \`any\` in an exported signature`);
   }
   const subpaths = Object.entries(manifest.exports).filter(([path]) => path !== "./package.json");
   for (const [subpath, target] of subpaths) {
     const { types, import: code } = typeof target === "object" && target ? target : {};
     if (!/^\.\/dist\/.+\.d\.ts$/.test(types ?? "") || !exists(types))
-      problems.push(`package.json#exports["${subpath}"] has no built types: ${types}`);
+      unique.push(`package.json#exports["${subpath}"] has no built types: ${types}`);
     if (!/^\.\/dist\/.+(?<!\.d)\.js$/.test(code ?? "") || !exists(code))
-      problems.push(`package.json#exports["${subpath}"] has no built code: ${code}`);
+      unique.push(`package.json#exports["${subpath}"] has no built code: ${code}`);
   }
   const dependencies = Object.keys(manifest.dependencies ?? {}).toSorted();
   for (const name of dependencies)
-    if (!DEPENDENCIES.includes(name)) problems.push(`package.json depends on ${name} at runtime`);
-  return { problems, subpaths: subpaths.length };
+    if (!DEPENDENCIES.includes(name)) unique.push(`package.json depends on ${name} at runtime`);
+  return { problems: unique, subpaths: subpaths.length, operations: sent.size };
 }
 
 /** The repository as {@link auditProtocol} wants it. */
 export async function collect() {
   const { endpointHost } = await importBuilt("dist/Region.js");
+  const files = readTree("src", ".ts");
+  const calls = operationsIn(files).operations.filter(({ service }) => service !== "fc");
   return {
-    files: readTree("src", ".ts"),
+    files,
     declarations: readTree("dist", ".d.ts"),
     manifest: readManifest(),
     endpointHost,
     exists: (path) => existsSync(resolve(repoRoot, path)),
+    captured: await captureRequests(await importBuilt("dist/index.js"), calls),
   };
 }
 
 await main(import.meta, "audit-protocol", async () => {
   const repository = await collect();
-  const { problems, subpaths } = auditProtocol(repository);
-  const [sources, services] = [repository.files, repository.endpointHost].map(
-    (r) => Object.keys(r).length,
-  );
+  const { problems, subpaths, operations } = auditProtocol(repository);
+  const { length } = repository.captured.requests;
   return {
     problems,
-    summary: `${sources} source files, ${services} service hosts and ${subpaths} package subpaths are sound.`,
+    summary: `${length} captured requests match the documentation of ${operations} operations and OSS. ${Object.keys(repository.files).length} source files and ${subpaths} package subpaths are sound.`,
   };
 });

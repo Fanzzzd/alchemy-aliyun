@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import * as protocol from "../scripts/audit-protocol.mjs";
 import * as services from "../scripts/audit-services.mjs";
+import { activeTests } from "../scripts/lib/syntax.mjs";
 
 type Services = Parameters<typeof services.auditServices>[0];
 type Protocol = Parameters<typeof protocol.auditProtocol>[0];
@@ -15,23 +16,37 @@ describe("audit:services", () => {
   let repository: Services;
   beforeAll(async () => {
     repository = await services.collect();
-  });
+  }, 60_000);
   const audit = (altered: Partial<Services>) =>
     services.auditServices({ ...repository, ...altered }).problems;
   const without = (list: string[], name: string) => list.filter((entry) => entry !== name);
+  const omit = <T>(record: Record<string, T>, name: string) =>
+    Object.fromEntries(Object.entries(record).filter(([key]) => key !== name));
+  /** The same change to a statement in every evaluation of one binding. */
+  const evaluatedAs = (id: string, change: object) => {
+    const cases = repository.evaluated[id];
+    if (typeof cases === "string") throw Error(cases);
+    return {
+      ...repository.evaluated,
+      [id]: cases.map((c) => ({
+        ...c,
+        statements: c.statements.map((s) => ({ ...s, ...change })),
+      })),
+    };
+  };
 
   it("accepts the repository", () => {
     expect(audit({})).toEqual([]);
   });
   it("wants every resource and binding registered, and nothing else", () => {
     const { registered } = repository;
-    expect(audit({ registered: without(registered, "Aliyun.RAM.Role") })).toEqual([
+    expect(audit({ registered: omit(registered, "Aliyun.RAM.Role") })).toEqual([
       "src/Providers.ts does not register Aliyun.RAM.Role",
     ]);
-    expect(audit({ registered: without(registered, "Aliyun.OSS.GetObject") })).toEqual([
+    expect(audit({ registered: omit(registered, "Aliyun.OSS.GetObject") })).toEqual([
       "src/Providers.ts does not register Aliyun.OSS.GetObject",
     ]);
-    expect(audit({ registered: [...registered, "Aliyun.MNS.Queue"] })).toEqual([
+    expect(audit({ registered: { ...registered, "Aliyun.MNS.Queue": [] } })).toEqual([
       "src/Providers.ts registers Aliyun.MNS.Queue, which no service declares",
     ]);
   });
@@ -42,6 +57,7 @@ describe("audit:services", () => {
         exported: {
           ...repository.exported,
           OSS: {
+            ...OSS,
             root: without(OSS.root, "Bucket"),
             subpath: without(OSS.subpath, "PutObjectHttp"),
           },
@@ -55,34 +71,42 @@ describe("audit:services", () => {
     expect(audit({ exports })).toEqual(['package.json#exports has no "./RAM"']);
   });
   it("wants a working provider for every resource", () => {
-    const { files } = repository;
-    const provider = /export const aliasProvider = provider\(Alias,/;
-    expect(audit({ files: change(files, "src/FC/Alias.ts", provider, "const none = (") })).toEqual([
-      "src/FC/Alias.ts: Alias has no provider",
+    const { files, registered } = repository;
+    const steps = without(registered["Aliyun.FC.Alias"], "delete");
+    expect(audit({ registered: { ...registered, "Aliyun.FC.Alias": steps } })).toEqual([
+      "The provider of Aliyun.FC.Alias has no delete",
     ]);
-    expect(
-      audit({ files: change(files, "src/FC/Alias.ts", "  delete: (", "  remove: (") }),
-    ).toEqual(["src/FC/Alias.ts: the provider of Alias has no delete"]);
     expect(
       audit({
         files: change(files, "src/FC/Alias.ts", '"Invalid FC alias name"', '"Not implemented"'),
       }),
-    ).toEqual(["src/FC/Alias.ts: the provider of Alias is a placeholder"]);
+    ).toEqual([expect.stringMatching(/^src\/FC\/Alias\.ts:\d+ is a placeholder$/)]);
   });
-  it("wants an implementation and tests for every binding", () => {
-    const { files } = repository;
-    const { "src/OSS/HeadObjectHttp.ts": _, ...rest } = files;
-    expect(audit({ files: rest })).toEqual([
-      "src/OSS/HeadObjectHttp.ts does not define HeadObjectHttp as a layer of HeadObject",
+  it("wants an implementation of every binding that can be run", () => {
+    const { files, evaluated } = repository;
+    const id = "Aliyun.OSS.HeadObject";
+    expect(audit({ files: omit(files, "src/OSS/HeadObjectHttp.ts") })).toContain(
+      "src/OSS/HeadObject.ts: src/OSS/HeadObjectHttp.ts is missing",
+    );
+    expect(audit({ evaluated: omit(evaluated, id) })).toEqual([
+      id + " could not be run: it has no implementation",
     ]);
+    expect(audit({ evaluated: { ...evaluated, [id]: "Error: no" } })).toEqual([
+      id + " could not be run: Error: no",
+    ]);
+  });
+  it("wants tests that run and check something for every binding and resource", () => {
+    const { files } = repository;
     const path = "test/oss.bindings.test.ts";
-    const untested = 'test/ has no describe("HeadObject") block with tests';
+    const untested =
+      'test/ has no describe("HeadObject") block with an active test that uses OSS.HeadObject';
+    expect(
+      audit({ files: change(files, path, 'describe("HeadObject"', 'describe.skip("HeadObject"') }),
+    ).toEqual([untested]);
     expect(
       audit({ files: change(files, path, 'describe("HeadObject"', 'describe("Head"') }),
     ).toEqual([untested]);
-    expect(
-      audit({ files: change(files, path, 'describe("HeadObject"', '// describe("HeadObject"') }),
-    ).toEqual([untested]);
+    // The describe block of the binding is there, but its tests are elsewhere.
     expect(
       audit({
         files: change(
@@ -95,27 +119,83 @@ describe("audit:services", () => {
     ).toEqual([untested]);
   });
   it.each([
-    ['Resource: ["*"]', 'Resource "*"'],
-    ['Resource: "*"', 'Resource "*"'],
-    ['Resource: [arnOf(fn), "*"]', 'Resource "*"'],
-    ['Resource: ["acs:fc:*:*:*"]', 'Resource "acs:fc:*:*:*"'],
-    ['Resource: [ossArn("*")]', "every bucket"],
-  ])("refuses a grant of %s", (grant, found) => {
+    ['it("a", () => { expect(OSS.Bucket); });', 1],
+    ['it.each([1])("a", () => { expect(OSS.Bucket); });', 1],
+    ['it("a", inCloud(async () => check()));\nconst check = () => expect(OSS.Bucket);', 1],
+    ['it("a", () => { OSS.Bucket; });', 0],
+    ['// it("a", () => { expect(OSS.Bucket); });', 0],
+    ['it.skip("a", () => { expect(OSS.Bucket); });', 0],
+    ['it.todo("a");\nexpect(OSS.Bucket);', 0],
+    ['it.skipIf(true)("a", () => { expect(OSS.Bucket); });', 0],
+    ['it.skip.each([1])("a", () => { expect(OSS.Bucket); });', 0],
+    ['describe.skip("b", () => { it("a", () => { expect(OSS.Bucket); }); });', 0],
+    ["const example = 'it(\"a\", () => { expect(OSS.Bucket); })';", 0],
+  ])("counts the tests that run in %s", (text, count) => {
+    const tests = activeTests(text).filter(({ paths }) => paths.has("OSS.Bucket"));
+    expect(tests).toHaveLength(count);
+  });
+  it.each([
+    'Resource: ["*"]',
+    'Resource: "*"',
+    'Resource: [arnOf(fn), "*"]',
+    'Resource: ["acs:fc:*:*:*"]',
+    "Resource: everything",
+  ])("refuses a grant with %s", (grant) => {
     const path = "src/FC/InvokeFunctionHttp.ts";
     const files = change(repository.files, path, "Resource: [arnOf(fn)]", grant);
     expect(audit({ files })).toEqual([
-      expect.stringMatching(/^src\/FC\/InvokeFunctionHttp\.ts:\d+ grants too much: /),
+      expect.stringMatching(/^src\/FC\/InvokeFunctionHttp\.ts:\d+ grants too much or hides it: /),
     ]);
-    expect(audit({ files })[0]).toContain(found);
   });
-  it("refuses a wildcard action, and allows a service without resources when it says why", () => {
+  it.each([
+    [{ Resource: ["*"] }, /asks for fc:InvokeFunction on "\*"/],
+    [{ Resource: ["acs:fc:*:*:functions/*"] }, /asks for fc:InvokeFunction on /],
+    [{ Resource: ["acs:fc:*:*:functions/audit-target-two"] }, /asks for fc:InvokeFunction on /],
+    [{ Resource: [] }, /names no resource/],
+    [{ Resource: undefined, NotResource: ["a"] }, /asks for something else than an action/],
+    [{ Action: ["fc:*"] }, /asks for the action "fc:\*"/],
+    [{ Action: ["*"] }, /asks for the action "\*"/],
+    [{ Action: ["fc:DeleteFunction"] }, /asks for fc:DeleteFunction, which .* does not say/],
+    [{ Action: [] }, /asks for something else than an action/],
+    [{ Effect: "Deny" }, /asks for something else than an action/],
+  ])("refuses a binding that asks for %j", (statement, problem) => {
+    const evaluated = evaluatedAs("Aliyun.FC.InvokeFunction", statement);
+    expect(audit({ evaluated })).toContainEqual(expect.stringMatching(problem));
+  });
+  it("refuses a grant in the source that no option asks for", () => {
+    const { evaluated } = repository;
+    const id = "Aliyun.OSS.GetObject";
+    const cases = evaluated[id];
+    if (typeof cases === "string") throw Error(cases);
+    const unused = cases.filter((c) => !c.options.includes("versioned"));
+    expect(audit({ evaluated: { ...evaluated, [id]: unused } })).toEqual([
+      "src/OSS/GetObjectHttp.ts grants oss:GetObjectVersion, which Aliyun.OSS.GetObject never asks for",
+    ]);
+  });
+  it.each([
+    ['["fc:*"]', 'grants too much: Action "fc:*"'],
+    ['["*"]', 'grants too much: Action "*"'],
+    ["[wide]", "has a grant that is not written out: Action [wide]"],
+    ["wide", "has a grant that is not written out: Action wide"],
+    ["[...wide]", "has a grant that is not written out: Action [...wide]"],
+    ['["fc:" + name]', 'has a grant that is not written out: Action ["fc:" + name]'],
+    ["[`fc:${name}`]", "has a grant that is not written out: Action [`fc:${name}`]"],
+  ])("refuses the action %s", (action, problem) => {
     const path = "src/FC/InvokeFunctionHttp.ts";
-    const wide = change(repository.files, path, '["fc:InvokeFunction"]', '["fc:*"]');
-    expect(audit({ files: wide })[0]).toContain('Action "fc:*"');
+    const files = change(repository.files, path, '["fc:InvokeFunction"]', action);
+    expect(audit({ files })).toContainEqual(expect.stringContaining(problem));
+  });
+  it("allows a service without resources when it says why", () => {
+    const path = "src/FC/InvokeFunctionHttp.ts";
+    const evaluated = evaluatedAs("Aliyun.FC.InvokeFunction", {
+      Action: ["fc:ListFunctions"],
+      Resource: ["*"],
+    });
     const line = '{ Effect: "Allow", Action: ["fc:InvokeFunction"], Resource: [arnOf(fn)] },';
     const scoped = '{ Effect: "Allow", Action: ["fc:ListFunctions"], Resource: ["*"] },';
     expect(
       audit({
+        evaluated,
         files: change(
           repository.files,
           path,
@@ -126,9 +206,10 @@ describe("audit:services", () => {
     ).toEqual([]);
     expect(
       audit({
+        evaluated,
         files: change(repository.files, path, line, "// audit:service-scoped\n" + scoped),
       }),
-    ).toHaveLength(1);
+    ).toHaveLength(2);
   });
   it("finds a new service directory that is not wired up", () => {
     const files = {
@@ -140,14 +221,16 @@ describe("audit:services", () => {
       "src/MNS/index.ts does not export Queue",
       "src/index.ts does not export MNS.Queue",
       "src/Providers.ts does not register Aliyun.MNS.Queue",
-      "src/MNS/index.ts: Queue has no provider",
+      "test/ has no active test with an expect that uses MNS.Queue",
     ]);
     expect(audit({ files: { ...files, "src/MNS/index.ts": "export const a = 1;" } })).toEqual([
       "src/MNS declares no resource or binding",
     ]);
     expect(
       audit({ files: { ...files, "src/MNS/index.ts": "const Queue = Resource(type);" } }),
-    ).toContain("src/MNS/index.ts declares a resource or binding in a form this audit cannot read");
+    ).toContain(
+      "src/MNS/index.ts:1 declares a resource or binding in a form this audit cannot read",
+    );
   });
 });
 
@@ -155,7 +238,7 @@ describe("audit:protocol", () => {
   let repository: Protocol;
   beforeAll(async () => {
     repository = await protocol.collect();
-  });
+  }, 60_000);
   const audit = (altered: Partial<Protocol>) =>
     protocol.auditProtocol({ ...repository, ...altered }).problems;
 
@@ -170,7 +253,7 @@ describe("audit:protocol", () => {
     const files = change(repository.files, "src/Arn.ts", 'from "./Errors.js"', specifier);
     expect(audit({ files })).toEqual([expect.stringMatching(message)]);
   });
-  it("wants the documented host and API version, with a comment", () => {
+  it("wants the documented host, with a comment", () => {
     const { endpointHost, files } = repository;
     expect(
       audit({ endpointHost: { ...endpointHost, ram: (r) => `ram.${r}.aliyuncs.com` } }),
@@ -179,16 +262,112 @@ describe("audit:protocol", () => {
     ]);
     expect(audit({ endpointHost: { ...endpointHost, mns: () => "mns.aliyuncs.com" } })).toEqual([
       "src/Region.ts: the mns host has no doc comment",
-      "mns (mns.aliyuncs.com) is not in the documented hosts of this audit",
+      "mns (mns.aliyuncs.com) is not in scripts/lib/official.mjs",
     ]);
-    const { sts: _, ...rest } = endpointHost;
-    expect(audit({ endpointHost: rest })).toEqual(["src/Region.ts has no host for sts"]);
-    expect(
-      audit({ files: change(files, "src/Protocol/client.ts", 'ram: "2015-05-01"', 'ram: "2014"') }),
-    ).toEqual([expect.stringContaining("ram uses API version 2014")]);
     expect(
       audit({ files: change(files, "src/Region.ts", /\/\*\* Resource Access.*\*\//, "") }),
     ).toEqual(["src/Region.ts: the ram host has no doc comment"]);
+  });
+  type Request = Protocol["captured"]["requests"][number];
+  /** Change the requests that `from` sent in one region, after they were signed. */
+  const resend = (from: string, alter: (request: Request) => Partial<Request>) => {
+    const { requests, problems } = repository.captured;
+    const own = (r: Request) => r.from === from && r.region === "cn-hongkong";
+    if (!requests.some(own)) throw Error("No request from " + from);
+    return {
+      problems,
+      requests: requests.map((r) => (own(r) ? { ...r, ...alter(r) } : r)),
+    };
+  };
+  const signature = (error: string) => `is not signed as documented: ${error}`;
+  it.each<[string, string, (r: Request) => Partial<Request>, string]>([
+    ["plain HTTP", "ram GetRole", () => ({ protocol: "http:" }), "is sent over http:"],
+    [
+      "another body",
+      "ram GetRole",
+      () => ({ body: new TextEncoder().encode("RoleName=other") }),
+      signature("PayloadMismatch"),
+    ],
+    [
+      "an unsigned header",
+      "ram GetRole",
+      (r) => ({ headers: { ...r.headers, "x-acs-extra": "1" } }),
+      signature("UnsignedHeader"),
+    ],
+    [
+      "no signature",
+      "ram GetRole",
+      (r) => ({ headers: { ...r.headers, authorization: undefined } }),
+      signature("Unsigned"),
+    ],
+    [
+      "another key",
+      "Aliyun.FC.Alias",
+      (r) => ({
+        headers: {
+          ...r.headers,
+          authorization: String(r.headers.authorization).replace("audit-key", "other-key"),
+        },
+      }),
+      signature("InvalidAccessKeyId.NotFound"),
+    ],
+    [
+      "another object",
+      "Aliyun.OSS.GetObject",
+      () => ({ path: "/other.txt" }),
+      signature("SignatureDoesNotMatch"),
+    ],
+    [
+      "another version in a presigned URL",
+      "Aliyun.OSS.PresignGetObject",
+      (r) => ({ search: r.search + "&versionId=other" }),
+      signature("SignatureDoesNotMatch"),
+    ],
+    [
+      "a bucket in the path",
+      "Aliyun.OSS.ListObjectsV2",
+      () => ({ host: "oss-cn-hongkong.aliyuncs.com" }),
+      "documented as <bucket>.oss-cn-hongkong.aliyuncs.com",
+    ],
+    [
+      "an unknown OSS operation",
+      "Aliyun.OSS.ListObjectsV2",
+      () => ({ search: "website" }),
+      "Unknown OSS request: GET /audit-bucket/?website=",
+    ],
+  ])("refuses a request with %s", (_, from, alter, problem) => {
+    expect(audit({ captured: resend(from, alter) })).toContainEqual(
+      expect.stringMatching(
+        new RegExp(`^${from} in cn-hongkong.*${problem.replaceAll(/[.?/]/g, "\\$&")}`),
+      ),
+    );
+  });
+  it("wants every operation that src/ names among the requests", () => {
+    const { requests } = repository.captured;
+    const rest = requests.filter((r) => r.headers["x-acs-action"] !== "DeleteAlias");
+    expect(audit({ captured: { problems: ["x could not be run"], requests: rest } })).toEqual([
+      "x could not be run",
+      expect.stringMatching(/^src\/FC\/Alias\.ts:\d+ sends DeleteAlias, which was not captured$/),
+    ]);
+  });
+  it.each([
+    ['c.rpc("ram", name, {}, z.unknown())', "sends an operation this audit cannot read"],
+    ['c.rpc(service, "GetRole", {}, z.unknown())', "sends an operation this audit cannot read"],
+    ['c["rpc"]("ram", "GetRole", {}, z.unknown())', "takes `rpc` off the client"],
+    ["call(c.fc)", "takes `fc` off the client"],
+    ["const { fcRaw } = c", "takes `fcRaw` off the client"],
+    ["signAcs3Request(request)", "signs a request outside src/Protocol/client.ts"],
+    ['c.rpc("ram", "GetUser", {}, z.unknown())', undefined],
+    ['c.rpc("ram", old ? "GetUser" : "GetRole", {}, z.unknown())', undefined],
+    ['(yield* client()).rpc("ram", "GetUserr", {}, z.unknown())', "sends GetUserr, which"],
+  ])("reads the operation of %s", (code, problem) => {
+    const files = {
+      ...repository.files,
+      "src/RAM/extra.ts": `export const extra = function* () {\n  ${code};\n};\n`,
+    };
+    expect(audit({ files })).toEqual(
+      problem ? [expect.stringContaining("src/RAM/extra.ts:2 " + problem)] : [],
+    );
   });
   it("refuses any in a declaration, but not in its comments", () => {
     const declarations = {

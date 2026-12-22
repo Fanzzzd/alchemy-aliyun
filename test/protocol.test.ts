@@ -522,7 +522,7 @@ it("retries 400 throttling and transport failures only for safe operations", () 
         ).toBeInstanceOf(Aliyun.AliyunNotFoundError);
         expect(
           yield* Effect.flip(c.rpc("vpc", "DescribeSecurityGroups", {}, z.unknown())),
-        ).toMatchObject({ code: "InvalidVersion" });
+        ).toMatchObject({ code: "InvalidProtocol" });
       }).pipe(
         Effect.provide(Aliyun.AliyunEnvironment.layer(cloud.credentials)),
         Effect.provide(FetchHttpClient.layer),

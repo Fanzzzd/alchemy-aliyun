@@ -6,6 +6,11 @@ type Details = Failure & {
   requestId?: string;
   action: string;
   hostId?: string;
+  /**
+   * Why access was refused, when the answer tells: the caller lacks a
+   * permission, or Function Compute cannot assume the role it was given.
+   */
+  reason?: "CallerDenied" | "RoleNotAssumable";
 };
 /** The constructor of an error with this tag and these fields. */
 type Tagged<Tag extends string, Fields> = new (
@@ -31,6 +36,18 @@ export type AliyunError =
   | AliyunCredentialsError
   | AliyunValidationError
   | AliyunTimeoutError;
+/**
+ * Whether Alibaba Cloud refused a request, so that nothing changed. A timeout,
+ * a lost connection or a server error leaves that open.
+ */
+export const isRejection = (error: unknown) =>
+  error instanceof AliyunValidationError ||
+  ((error instanceof AliyunApiError ||
+    error instanceof AliyunNotFoundError ||
+    error instanceof AliyunThrottledError ||
+    error instanceof AliyunConflictError) &&
+    error.status >= 400 &&
+    error.status < 500);
 export const invalid = (message: string) => new AliyunValidationError({ message });
 /** Run a check that throws `AliyunValidationError` and fail with that error. */
 export const checked = <A>(check: () => A) =>
@@ -56,7 +73,7 @@ export function apiError(d: Details) {
     /\.NotFound$|^EntityNotExist\b/i.test(d.code)
   )
     return new AliyunNotFoundError(d);
-  if ([409, 412].includes(d.status) || /^EntityAlreadyExists\b/.test(d.code))
+  if ([409, 412].includes(d.status) || /^(EntityAlreadyExists|DeleteConflict)\b/.test(d.code))
     return new AliyunConflictError(d);
   if (d.status === 429 || d.code.startsWith("Throttling")) return new AliyunThrottledError(d);
   return new AliyunApiError(d);

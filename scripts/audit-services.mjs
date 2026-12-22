@@ -1,91 +1,195 @@
-// Checks that every service directory in src/ is wired up completely:
+// Checks that every service is wired up completely and that no binding asks for
+// more than it names:
 //
-// - every Resource has a provider that can read, write and delete it, is
-//   registered in src/Providers.ts, and is exported from its service, the root
-//   and the package subpath;
-// - every Binding.Service has an `<Name>Http` layer that is exported and
-//   registered, and a `describe("<Name>")` block with tests;
-// - no binding asks for every resource or a wildcard action. An API that has no
-//   resource says so in a comment above the grant:
-//   `// audit:service-scoped <why the API has no resource>`.
+// - the resources and bindings that src/ declares, that the built package
+//   exports and that src/Providers.ts registers are the same;
+// - every resource has a provider that can read, write and delete it;
+// - every binding has an `<Name>Http` layer;
+// - an active test with an `expect` uses every resource and every binding, and
+//   the one of a binding is in its `describe("<Name>")` block;
+// - every binding is run for every combination of its options, and may only ask
+//   for named actions on the one target it is bound to;
+// - every grant in src/ is written out. An action that is not a plain literal, or
+//   a list of grants this audit cannot read, is a problem. So is a grant in the
+//   source that no combination of options asks for, or one that only shows up
+//   when the binding runs.
 //
-// What is registered and exported comes from the built package, so run the
-// build first. The rest comes from the source text.
+// An API that has no resource says so in a comment above its grant:
+// `// audit:service-scoped <why the API has no resource>`.
+//
+// The exports, the registry and the grants come from dist/, so run the build first.
 import { Effect, Layer } from "effect";
+import { evaluateBinding, TARGET } from "./lib/bindings.mjs";
+import { exportProblem, importBuilt, main, readManifest, readTree } from "./lib/repository.mjs";
 import {
-  exportProblem,
-  importBuilt,
-  lineOf,
-  main,
-  readManifest,
-  readTree,
-  withoutComments,
-} from "./lib/repository.mjs";
+  activeTests,
+  bare,
+  find,
+  keyOf,
+  lineAt,
+  parse,
+  pathOf,
+  sourceOf,
+  stringOf,
+  walk,
+} from "./lib/syntax.mjs";
 
 /** Directories in src/ that declare no cloud resource or binding. */
 const SUPPORT = new Set(["Alchemist", "Protocol", "StateStore"]);
-const RESOURCE = /\bconst (\w+) = Resource<(\w+)>\(\s*"([^"]+)"/g;
-const BINDING = /\bconst (\w+) = Binding\.Service<(\w+)>\(\s*"([^"]+)"/g;
 const PLACEHOLDER = /not (?:yet )?implemented|\bTODO\b|\bFIXME\b/i;
-/** Any call that creates one, however it is written. */
-const DECLARES = {
-  Resource: /=\s*Resource(?:<[^();]*>)?\(/g,
-  Binding: /=\s*Binding\.Service(?:<[^();]*>)?\(/g,
-};
-const GRANT = /\b(Action|action|Resource)\s*:/g;
-/** `*`, or a resource name whose resource is `*`. */
-const EVERY_RESOURCE = /^(?:acs:[^:]*:[^:]*:[^:]*:)?\*$/;
+const ID = /^Aliyun\.(\w+)\.(\w+)$/;
+const ACTION = /^[a-z][a-z0-9-]*:[A-Z][A-Za-z0-9]+$/;
+/** Text that names one or more actions, also with wildcards. */
+const LIKE_ACTION = /^[a-z*][a-z0-9*-]*:[A-Z*?][A-Za-z0-9*?]*$/;
+/** The target itself, or what is in it, in any account and region. */
+const ON_TARGET = new RegExp(`^acs:[a-z]+:[^:]*:[^:]*:(?:[a-z]+/)?${TARGET}(?:/.*)?$`);
 const SERVICE_SCOPED = /\/\/ audit:service-scoped \S+/;
-
-const count = (text, pattern) => [...text.matchAll(pattern)].length;
-/** The source from `start` to the next top-level statement that begins with `boundary`. */
-const block = (text, start, boundary) => {
-  const rest = text.slice(start + 1);
-  const end = rest.search(boundary);
-  return end < 0 ? rest : rest.slice(0, end);
-};
-
-/** Find `<const> = provider(<resource>, …)` among the files of a service. */
-function providerOf(files, name) {
-  for (const [path, text] of files) {
-    const start = text.search(new RegExp(`\\bconst \\w+ = provider\\(\\s*${name},`));
-    if (start >= 0) return { path, body: block(text, start, /^(?:export )?(?:const|type) /m) };
-  }
-}
 /**
- * The string literals of the property value at `start`, without the arguments of
- * calls: `[ossArn(name, "*"), "*"]` yields only the second `*`.
+ * The few places that handle actions without granting any: the helper all OSS
+ * bindings share, whose result this audit evaluates for each of them, and the
+ * schemas of policy documents that users write.
  */
-function literalsAt(text, start) {
-  const literals = [];
-  let calls = 0,
-    depth = 0;
-  for (const { 0: token } of text.slice(start).matchAll(/"[^"\n]*"|[()[\]{},;]/g)) {
-    if (token.startsWith('"')) {
-      if (!calls) literals.push(token.slice(1, -1));
-    } else if (token === "(") calls++;
-    else if (token === ")") calls--;
-    else if (token === "[" || token === "{") depth++;
-    else if (token === "]" || token === "}") depth--;
-    if (calls < 0 || depth < 0 || (!calls && !depth && /[,;]/.test(token))) break;
-  }
-  return literals;
+const READERS = {
+  "src/OSS/BindingHttp.ts": ["[action]"],
+  "src/OSS/BucketPolicy.ts": ["actionSchema"],
+  "src/RAM/PolicyDocument.ts": ["actionSchema"],
+};
+const GRANT_HELPER = "src/OSS/BindingHttp.ts";
+/** Assuming a role is how hosts get credentials. The role in question is always named. */
+const ASSUME_ROLE = "sts:AssumeRole";
+
+/** Resources and bindings a file declares, and declarations it hides from this audit. */
+function declarationsIn(path, text) {
+  const found = [],
+    problems = [];
+  walk(parse(text), (node, ancestors) => {
+    if (node.type !== "CallExpression") return;
+    const callee = pathOf(node.callee);
+    if (callee !== "Resource" && callee !== "Binding.Service") return;
+    const parent = ancestors.at(-1);
+    const name = parent?.type === "VariableDeclarator" ? parent.id.name : undefined;
+    const id = stringOf(node.arguments[0]);
+    if (!name || !id)
+      problems.push(
+        `${path}:${lineAt(text, node)} declares a resource or binding in a form this audit cannot read`,
+      );
+    else found.push({ kind: callee === "Resource" ? "resource" : "binding", name, id, path });
+  });
+  return { found, problems };
 }
-function wildcardGrants(path, original) {
-  const problems = [];
-  const text = withoutComments(original);
-  const lines = original.split("\n");
-  const refuse = (index, what) => {
-    const line = lineOf(text, index);
-    if (!SERVICE_SCOPED.test(lines[line - 2] ?? ""))
-      problems.push(`${path}:${line} grants too much: ${what}`);
-  };
-  for (const { 0: match, 1: field, index } of text.matchAll(GRANT)) {
-    const wide = field === "Resource" ? EVERY_RESOURCE : /[*?]/;
-    const literal = literalsAt(text, index + match.length).find((value) => wide.test(value));
-    if (literal !== undefined) refuse(index, `${field} "${literal}"`);
+
+/** Whether every value in a list of grants is in sight. */
+function isWrittenOut(node) {
+  const value = bare(node);
+  switch (value.type) {
+    case "Literal":
+      return true;
+    case "ArrayExpression":
+      return value.elements.every((e) => e && isWrittenOut(e));
+    case "SpreadElement":
+      return isWrittenOut(value.argument);
+    case "ObjectExpression":
+      // The values of statements are checked one by one.
+      return value.properties.every(
+        (p) => p.type === "Property" && (isStatementField(keyOf(p)) || isWrittenOut(p.value)),
+      );
+    case "ConditionalExpression":
+      return isWrittenOut(value.consequent) && isWrittenOut(value.alternate);
+    case "CallExpression":
+      return pathOf(value.callee) === "grantsOn" && isWrittenOut(value.arguments[1]);
   }
-  for (const { index } of text.matchAll(/\bossArn\(\s*"\*"/g)) refuse(index, "every bucket");
+  return false;
+}
+const isStatementField = (name) => /^(?:Not)?(?:Action|Resource)$|^action$/.test(name ?? "");
+
+/**
+ * Check how a file writes its grants, and list the actions of its bindings.
+ * @returns {{ problems: string[], actions: { action: string, scoped: boolean }[] }}
+ */
+function grantsIn(path, text) {
+  const problems = [],
+    actions = [];
+  const lines = text.split("\n");
+  const isBinding = path.endsWith("Http.ts") && path !== GRANT_HELPER;
+  const allowed = new Set();
+  const refuse = (node, message) => problems.push(`${path}:${lineAt(text, node)} ${message}`);
+  walk(parse(text), (node) => {
+    if (node.type !== "Property") return;
+    const key = keyOf(node);
+    if (key === undefined) {
+      if (isBinding) refuse(node, "has a computed property, which could hide a grant");
+      return;
+    }
+    if (key === "NotAction" || key === "NotResource")
+      return void refuse(node, `grants everything but ${sourceOf(text, node.value)}`);
+    const scoped = SERVICE_SCOPED.test(lines[lineAt(text, node) - 2] ?? "");
+    const value = bare(node.value);
+    const values = value.type === "ArrayExpression" ? value.elements : [value];
+    if (key === "Action" || (key === "action" && isBinding)) {
+      if (READERS[path]?.includes(sourceOf(text, value))) return;
+      for (const item of values) {
+        const action = item && stringOf(item);
+        if (action === undefined)
+          refuse(node, `has a grant that is not written out: ${key} ${sourceOf(text, value)}`);
+        else if (!ACTION.test(action)) refuse(node, `grants too much: ${key} "${action}"`);
+        else {
+          allowed.add(bare(item));
+          actions.push({ action, scoped });
+        }
+      }
+    } else if (key === "Resource" && isBinding) {
+      for (const item of values) {
+        const resource = item && stringOf(item);
+        if (resource === undefined ? bare(item ?? value)?.type !== "CallExpression" : !scoped)
+          refuse(node, `grants too much or hides it: Resource ${sourceOf(text, value)}`);
+      }
+    } else if (isBinding && /^(?:policyStatements|grants|optional)$/.test(key))
+      if (!isWrittenOut(value))
+        refuse(node, `has grants this audit cannot read: ${key} ${sourceOf(text, value)}`);
+  });
+  // An action in any other place is one step from a grant nobody checked.
+  for (const node of find(
+    parse(text),
+    (n) => n.type === "Literal" || n.type === "TemplateLiteral",
+  )) {
+    const value = stringOf(node);
+    if (!allowed.has(node) && value !== ASSUME_ROLE && LIKE_ACTION.test(value ?? ""))
+      refuse(node, `names the action "${value}" outside a grant`);
+  }
+  return { problems, actions };
+}
+
+/** What a binding asked for that it should not have, and what it did not ask for. */
+function evaluationProblems({ id, path }, cases, actions) {
+  const problems = [];
+  const scoped = new Set(actions.filter((a) => a.scoped).map((a) => a.action));
+  const asked = new Set();
+  for (const { options, statements } of cases) {
+    const when = options.length ? ` with ${options.join(" and ")}` : "";
+    if (!statements.length) problems.push(`${id} asks for no permission${when}`);
+    for (const statement of statements) {
+      const { Effect: effect, Action, Resource, NotAction, NotResource } = statement;
+      const names = [Action ?? []].flat();
+      for (const action of names) {
+        asked.add(action);
+        if (typeof action !== "string" || !ACTION.test(action))
+          problems.push(`${id} asks for the action ${JSON.stringify(action)}${when}`);
+      }
+      if (effect !== "Allow" || !names.length || NotAction || NotResource)
+        problems.push(`${id} asks for something else than an action${when}`);
+      const resources = [Resource ?? []].flat();
+      const everywhere = names.length > 0 && names.every((action) => scoped.has(action));
+      if (!resources.length) problems.push(`${id} names no resource${when}`);
+      for (const resource of resources)
+        if (!everywhere && !(typeof resource === "string" && ON_TARGET.test(resource)))
+          problems.push(`${id} asks for ${names} on ${JSON.stringify(resource)}${when}`);
+    }
+  }
+  const written = new Set(actions.map((a) => a.action));
+  for (const action of asked)
+    if (!written.has(action)) problems.push(`${id} asks for ${action}, which ${path} does not say`);
+  for (const action of written)
+    if (!asked.has(action)) problems.push(`${path} grants ${action}, which ${id} never asks for`);
   return problems;
 }
 
@@ -93,112 +197,119 @@ function wildcardGrants(path, original) {
  * @param {{
  *   files: Record<string, string>,
  *   exports: Record<string, { types?: string, import?: string }>,
- *   registered: string[],
- *   exported: Record<string, { root: string[], subpath: string[] }>,
- * }} repository
+ *   registered: Record<string, string[]>,
+ *   exported: Record<string, { root: string[], subpath: string[], ids: Record<string, string> }>,
+ *   evaluated: Record<string, { options: string[], statements: any[] }[] | string>,
+ * }} repository `registered` has the functions of each provider, `ids` the
+ * resources and bindings a service exports, and `evaluated` what each binding
+ * asked for, or why it could not be run.
  */
-export function auditServices({ files, exports, registered, exported }) {
+export function auditServices({ files, exports, registered, exported, evaluated }) {
   const problems = [];
-  const declared = { resources: [], bindings: [] };
-  const directories = [
-    ...new Set(Object.keys(files).flatMap((path) => /^src\/(\w+)\//.exec(path)?.[1] ?? [])),
-  ].toSorted();
+  const sources = Object.entries(files).filter(([path]) => path.startsWith("src/"));
   const tests = Object.entries(files)
-    .filter(([path]) => path.startsWith("test/"))
-    .map(([, text]) => withoutComments(text));
+    .filter(([path]) => path.endsWith(".test.ts"))
+    .flatMap(([, text]) => activeTests(text));
+  const uses = ({ paths }, service, name) =>
+    paths.has(`${service}.${name}`) || paths.has(`Aliyun.${service}.${name}`);
 
-  for (const service of directories) {
-    const sources = Object.entries(files)
-      .filter(([path]) => path.startsWith(`src/${service}/`))
-      .map(([path, text]) => [path, withoutComments(text)]);
-    const resources = [],
-      bindings = [];
-    for (const [path, text] of sources) {
-      const found = {
-        Resource: [...text.matchAll(RESOURCE)],
-        Binding: [...text.matchAll(BINDING)],
-      };
-      if (
-        found.Resource.length !== count(text, DECLARES.Resource) ||
-        found.Binding.length !== count(text, DECLARES.Binding)
-      )
-        problems.push(`${path} declares a resource or binding in a form this audit cannot read`);
-      for (const [kind, matches] of Object.entries(found))
-        for (const [, name, type, id] of matches) {
-          if (name !== type || id !== `Aliyun.${service}.${name}`)
-            problems.push(`${path}: ${name} should be "Aliyun.${service}.${name}", not "${id}"`);
-          (kind === "Resource" ? resources : bindings).push({ name, id, path });
-        }
-    }
-    const empty = !resources.length && !bindings.length;
-    if (SUPPORT.has(service)) {
-      if (!empty) problems.push(`src/${service} declares resources but is listed as support code`);
-      continue;
-    }
-    if (empty) {
+  const declared = [];
+  const grants = {};
+  for (const [path, text] of sources) {
+    const { found, problems: unreadable } = declarationsIn(path, text);
+    problems.push(...unreadable);
+    declared.push(...found);
+    grants[path] = grantsIn(path, text);
+    problems.push(...grants[path].problems);
+  }
+  for (const { path, name, id } of declared) {
+    const service = /^src\/(\w+)\//.exec(path)?.[1];
+    if (id !== `Aliyun.${service}.${name}`)
+      problems.push(`${path}: ${name} should be "Aliyun.${service}.${name}", not "${id}"`);
+    else if (SUPPORT.has(service))
+      problems.push(`src/${service} declares ${name} but is listed as support code`);
+  }
+
+  const services = new Set(sources.flatMap(([path]) => /^src\/(\w+)\//.exec(path)?.[1] ?? []));
+  for (const service of [...services].toSorted()) {
+    if (SUPPORT.has(service)) continue;
+    const own = declared.filter((d) => d.path.startsWith(`src/${service}/`));
+    if (!own.length) {
       problems.push(`src/${service} declares no resource or binding`);
       continue;
     }
-
     const missing = exportProblem(exports, "./" + service, service + "/index");
     if (missing) problems.push(missing);
     if (!files[`src/${service}/index.ts`]) problems.push(`src/${service}/index.ts is missing`);
-    const offered = exported[service] ?? { root: [], subpath: [] };
+    const offered = exported[service] ?? { root: [], subpath: [], ids: {} };
     const requireExport = (name) => {
       if (!offered.subpath.includes(name))
         problems.push(`src/${service}/index.ts does not export ${name}`);
       if (!offered.root.includes(name))
         problems.push(`src/index.ts does not export ${service}.${name}`);
     };
-    const requireRegistered = ({ id }) => {
-      if (!registered.includes(id)) problems.push(`src/Providers.ts does not register ${id}`);
-    };
+    // The built package has the last word on what users can reach.
+    for (const [name, id] of Object.entries(offered.ids))
+      if (!own.some((d) => d.name === name && d.id === id))
+        problems.push(
+          `src/${service} exports ${name} (${id}) without a declaration in plain sight`,
+        );
 
-    for (const resource of resources) {
-      requireExport(resource.name);
-      requireRegistered(resource);
-      const provider = providerOf(sources, resource.name);
-      if (!provider) {
-        problems.push(`${resource.path}: ${resource.name} has no provider`);
+    for (const declaration of own) {
+      const { kind, name, id, path } = declaration;
+      requireExport(name);
+      const steps = registered[id];
+      if (!steps) problems.push(`src/Providers.ts does not register ${id}`);
+      if (kind === "resource") {
+        if (steps)
+          for (const step of ["read", "reconcile", "delete"])
+            if (!steps.includes(step)) problems.push(`The provider of ${id} has no ${step}`);
+        if (!tests.some((test) => uses(test, service, name)))
+          problems.push(`test/ has no active test with an expect that uses ${service}.${name}`);
         continue;
       }
-      for (const step of ["read", "reconcile", "delete"])
-        if (!new RegExp(`\\b${step}:`).test(provider.body))
-          problems.push(`${provider.path}: the provider of ${resource.name} has no ${step}`);
-      if (PLACEHOLDER.test(provider.body))
-        problems.push(`${provider.path}: the provider of ${resource.name} is a placeholder`);
-    }
-    for (const binding of bindings) {
-      const { name } = binding;
-      requireExport(name);
       requireExport(name + "Http");
-      requireRegistered(binding);
-      const path = `src/${service}/${name}Http.ts`;
-      if (
-        !new RegExp(`\\bconst ${name}Http = Layer\\.effect\\(\\s*${name},`).test(files[path] ?? "")
-      )
-        problems.push(`${path} does not define ${name}Http as a layer of ${name}`);
-      const title = new RegExp(`^describe\\("(?:${service}\\.)?${name}"`, "m");
-      if (
-        !tests.some((text) => {
-          const start = text.search(title);
-          return start >= 0 && /\bit(?:\.each)?\(/.test(block(text, start, /^describe\(/m));
-        })
-      )
-        problems.push(`test/ has no describe("${name}") block with tests`);
+      const titled = tests.filter(({ titles }) =>
+        titles.some((title) => title === name || title === `${service}.${name}`),
+      );
+      if (!titled.some((test) => uses(test, service, name)))
+        problems.push(
+          `test/ has no describe("${name}") block with an active test that uses ${service}.${name}`,
+        );
+      const implementation = `src/${service}/${name}Http.ts`;
+      if (!grants[implementation]) problems.push(`${path}: ${implementation} is missing`);
+      const cases = evaluated[id];
+      if (!Array.isArray(cases))
+        problems.push(`${id} could not be run: ${cases ?? "it has no implementation"}`);
+      else
+        problems.push(
+          ...evaluationProblems(
+            { id, path: implementation },
+            cases,
+            grants[implementation]?.actions ?? [],
+          ),
+        );
     }
-    for (const [path] of sources)
-      if (path.endsWith("Http.ts")) problems.push(...wildcardGrants(path, files[path]));
-    declared.resources.push(...resources);
-    declared.bindings.push(...bindings);
+    for (const [path, text] of sources)
+      if (path.startsWith(`src/${service}/`))
+        for (const node of find(parse(text), (n) => n.type === "Literal"))
+          if (PLACEHOLDER.test(stringOf(node) ?? ""))
+            problems.push(`${path}:${lineAt(text, node)} is a placeholder`);
   }
-  const known = new Set([...declared.resources, ...declared.bindings].map((d) => d.id));
-  for (const id of registered)
-    if (id.startsWith("Aliyun.") && !known.has(id))
+  const known = new Set(declared.map((d) => d.id));
+  for (const id of Object.keys(registered))
+    if (!known.has(id))
       problems.push(`src/Providers.ts registers ${id}, which no service declares`);
-  return { problems, ...declared };
+  const count = (kind) => declared.filter((d) => d.kind === kind).length;
+  return { problems, resources: count("resource"), bindings: count("binding") };
 }
 
+/** The ID of a resource or binding, by the shape Alchemy gives them. */
+const idOf = (value) => {
+  if (typeof value !== "function") return;
+  const id = value.Type ?? value.key;
+  return typeof id === "string" && ID.test(id) ? id : undefined;
+};
 /** The repository as {@link auditServices} wants it. */
 export async function collect() {
   const root = await importBuilt("dist/index.js");
@@ -207,25 +318,40 @@ export async function collect() {
   const context = await Effect.runPromise(
     Effect.scoped(Layer.build(root.resources.pipe(Layer.provide(environment)))),
   );
+  const registered = {};
+  for (const [id, provider] of context.mapUnsafe)
+    if (ID.test(id))
+      registered[id] = Object.keys(provider).filter((step) => typeof provider[step] === "function");
+
   const files = { ...readTree("src", ".ts"), ...readTree("test", ".ts") };
-  const exported = {};
+  const exported = {},
+    evaluated = {};
   for (const [subpath, target] of Object.entries(exports)) {
     const service = subpath.slice(2);
     if (!target.import || !files[`src/${service}/index.ts`]) continue;
     const module = await importBuilt(target.import);
-    // A copy is not the same resource, so only the same value counts.
+    const ids = {};
+    for (const [name, value] of Object.entries(module)) if (idOf(value)) ids[name] = idOf(value);
     exported[service] = {
       subpath: Object.keys(module),
+      // A copy is not the same resource, so only the same value counts.
       root: Object.keys(module).filter((name) => root[service]?.[name] === module[name]),
+      ids,
     };
+    for (const [name, id] of Object.entries(ids)) {
+      if (module[name].Type || !module[name + "Http"]) continue;
+      evaluated[id] = await evaluateBinding(module[name], module[name + "Http"]).catch(String);
+    }
   }
-  return { files, exports, registered: [...context.mapUnsafe.keys()], exported };
+  return { files, exports, registered, exported, evaluated };
 }
 
 await main(import.meta, "audit-services", async () => {
-  const { problems, resources, bindings } = auditServices(await collect());
+  const repository = await collect();
+  const { problems, resources, bindings } = auditServices(repository);
+  const cases = Object.values(repository.evaluated).flat().length;
   return {
     problems,
-    summary: `${resources.length} resources and ${bindings.length} bindings are complete.`,
+    summary: `${resources} resources and ${bindings} bindings are complete. The bindings ask for what they say in ${cases} combinations of options.`,
   };
 });

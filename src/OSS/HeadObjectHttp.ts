@@ -7,10 +7,11 @@ export const HeadObjectHttp = Layer.effect(
   HeadObject,
   makeBucketHttpBinding({
     tag: "Aliyun.OSS.HeadObject",
-    grants: [
-      { action: "oss:GetObject", on: "objects" },
-      { action: "oss:ListObjects", on: "bucket" },
-    ],
+    grants: [{ action: "oss:GetObject", on: "objects" }],
+    optional: {
+      versioned: [{ action: "oss:GetObjectVersion", on: "objects" }],
+      includeListObjects: [{ action: "oss:ListObjects", on: "bucket" }],
+    },
     call: (c, bucket, { key, versionId }: HeadObjectRequest) =>
       headObject(c, bucket, key, versionId),
   }),

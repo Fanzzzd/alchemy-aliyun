@@ -13,17 +13,25 @@ pnpm run verify
 
 ## Audits
 
-`pnpm run audit:services` reads every directory in `src/` and fails when:
+Both audits run the built package, and treat anything they cannot read as a problem.
 
-- a `Resource` has no provider with `read`, `reconcile` and `delete`, or is missing from `src/Providers.ts`, its service index, the root export or `package.json#exports`;
-- a `Binding.Service` has no `<Name>Http.ts` layer, is not registered, or has no `describe("<Name>")` block with tests;
-- a binding grants a wildcard action or every resource. For an API without a resource, put `// audit:service-scoped <reason>` on the line above the grant.
+`pnpm run audit:services` compares what `src/` declares, what `dist/` exports and what `src/Providers.ts` registers. It fails when:
 
-`pnpm run audit:protocol` fails on a relative import without `.js`, a service host or API version that differs from the documented one, `any` in an exported signature, a subpath without built code and types, or a new runtime dependency.
+- a resource or binding is missing from one of the three, or from `package.json#exports`;
+- a resource has no `read`, `reconcile` or `delete`, or no active test with an `expect` uses it;
+- a binding has no `<Name>Http.ts` layer, or no active test in `describe("<Name>")`;
+- a binding asks for a wildcard action or for more than the resource it is bound to. The audit binds each one to a stand-in host with every combination of its options and checks the statements the host gets;
+- a grant is not written as plain literals in the `<Name>Http.ts` file, even when its value would be fine. For an API without a resource, put `// audit:service-scoped <reason>` on the line above the grant.
+
+`pnpm run audit:protocol` replaces `fetch`, lets the package send every operation it has, and compares host, API version, method, path and signature of each request with the documentation. It also fails on an operation whose name is not a plain literal, one that no request covers, a relative import without `.js`, `any` in an exported signature, a subpath without built code and types, or a new runtime dependency.
+
+The documentation is in `scripts/lib/official.mjs` and the signature check in `scripts/lib/wire.mjs`. The mock account uses the same two files. They share no code with `src/`, so never copy a value from there. When you call a new API, take its row from the official metadata linked in the file, and add a scenario to `scripts/lib/capture.mjs` if it belongs to FC or OSS.
+
+`test/audit-gates.test.ts` breaks a copy of the repository in one way at a time and runs the real commands on it. Add a case when you add a rule.
 
 ## Adding a binding
 
-1. Declare the contract in `src/<Service>/<Name>.ts` and the layer in `src/<Service>/<Name>Http.ts`. Bind the smallest grant on the resource itself, never on `*`.
+1. Declare the contract in `src/<Service>/<Name>.ts` and the layer in `src/<Service>/<Name>Http.ts`. Bind the smallest grant on the resource itself, never on `*`. Put a permission that only some callers need behind an option that is off by default.
 2. Export both from `src/<Service>/index.ts` and add the layer to `src/<Service>/bindings.ts`.
 3. Teach `test/mockAlibabaCloud.ts` the operation. It evaluates the RAM policies of the caller with `evaluateRamPolicy` and records every decision in `decisions`.
 4. Test what the bound function may do and what it may not do. See `permitted` in `test/oss.bindings.test.ts`.

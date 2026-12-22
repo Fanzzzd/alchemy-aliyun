@@ -5,7 +5,12 @@ import { invalid, type AliyunError } from "../Errors.js";
 import { pathOf } from "../Protocol/common.js";
 import { decode } from "../Protocol/xml.js";
 import { bucketLabel, grantsOn, locate, type BucketTarget } from "./BindingHttp.js";
-import { CopyObject, type CopyObjectRequest, type CopyObjectResult } from "./CopyObject.js";
+import {
+  CopyObject,
+  type CopyObjectOptions,
+  type CopyObjectRequest,
+  type CopyObjectResult,
+} from "./CopyObject.js";
 import { settingHeaders, unquote } from "./object.js";
 
 const TAG = "Aliyun.OSS.CopyObject";
@@ -16,7 +21,11 @@ export const CopyObjectHttp = Layer.effect(
   CopyObject,
   Effect.gen(function* () {
     const bind = yield* AliyunBindings.Bind;
-    return Effect.fn(function* (source: BucketTarget, destination: BucketTarget) {
+    return Effect.fn(function* (
+      source: BucketTarget,
+      destination: BucketTarget,
+      { versioned = false }: CopyObjectOptions = {},
+    ) {
       const from = yield* locate(source);
       const to = yield* locate(destination);
       const resolve = yield* AliyunBindings.makeClientResolver;
@@ -24,11 +33,15 @@ export const CopyObjectHttp = Layer.effect(
         const [first, second] = AliyunBindings.sortResourcesByLogicalId(
           [source, destination].map((bucket) => ({ LogicalId: bucketLabel(bucket) })),
         );
-        // The label names the source, or copies in both directions would share
-        // one label and the later binding would drop the earlier one's grants.
-        yield* bind`${TAG}(${first.LogicalId}, ${second.LogicalId}; from ${bucketLabel(source)})`({
+        const origin = bucketLabel(source) + (versioned ? "; versioned" : "");
+        // The label names the source and the option, or bindings that differ in
+        // them would share one label and the last would drop the others' grants.
+        yield* bind`${TAG}(${first.LogicalId}, ${second.LogicalId}; from ${origin})`({
           policyStatements: [
             ...grantsOn(source, [{ action: "oss:GetObject", on: "objects" }]),
+            ...(versioned
+              ? grantsOn(source, [{ action: "oss:GetObjectVersion", on: "objects" }])
+              : []),
             ...grantsOn(destination, [{ action: "oss:PutObject", on: "objects" }]),
           ],
         });

@@ -41,6 +41,7 @@ const parents: Record<string, readonly [type: string, attribute: string]> = {
   bucket: ["Aliyun.OSS.Bucket", "bucketName"],
   roleName: ["Aliyun.RAM.Role", "roleName"],
   userName: ["Aliyun.RAM.User", "userName"],
+  groupName: ["Aliyun.RAM.Group", "groupName"],
   policyName: ["Aliyun.RAM.Policy", "policyName"],
 };
 function newParent(key: PropertyKey, value: unknown) {

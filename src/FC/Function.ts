@@ -4,22 +4,15 @@ import { deepEqual, isResolved } from "alchemy/Diff";
 import { envStrings } from "alchemy/RuntimeContext";
 import { Effect, Redacted } from "effect";
 import { z } from "zod";
-import { parseAcsArn } from "../Arn.js";
+import { parseAcsArn, ramArn } from "../Arn.js";
 import { physical, provider, optional, replacement, withBindings } from "../Lifecycle.js";
-import { checked, invalid, poll } from "../Errors.js";
+import { AliyunApiError, checked, invalid, poll } from "../Errors.js";
+import { whilePropagating } from "../Propagation.js";
 import type { Client } from "../Protocol/client.js";
 import { sha256 } from "../Protocol/common.js";
-import {
-  detachBound,
-  grantBound,
-  putRole,
-  removeRole,
-  revokeBound,
-  trustServices,
-  type BoundPolicy,
-} from "../RAM/api.js";
 import type { RamPolicyStatement } from "../RAM/PolicyDocument.js";
 import { endpointHost, type AliyunRegion } from "../Region.js";
+import { removePermissions, withPermissions, type FunctionPermissions } from "./permissions.js";
 
 type Code =
   | {
@@ -104,11 +97,7 @@ type Attributes = Omit<z.infer<typeof schema>, "functionArn" | "codeChecksum"> &
   codeChecksum: string;
   cnameTarget: string;
   /** The RAM policy, and possibly the role, that bindings created. */
-  ramBinding?: BoundPolicy & {
-    roleArn: string;
-    /** Whether Alchemy created the role and deletes it with the function. */
-    managedRole: boolean;
-  };
+  ramBinding?: FunctionPermissions;
 };
 export type Function = Resource<"Aliyun.FC.Function", FunctionProps, Attributes, FunctionBinding>;
 export const Function = Resource<Function>("Aliyun.FC.Function");
@@ -135,6 +124,27 @@ const get = Effect.fn(function* (c: Client, name: string) {
     codeChecksum: row.codeChecksum ?? "",
   };
 });
+/** The role the function runs as now. */
+const liveRole = (c: Client, name: string) =>
+  optional(
+    c.fc(
+      "GetFunction",
+      "GET",
+      path + "/" + name,
+      undefined,
+      z.object({ role: z.string().nullish() }),
+    ),
+  ).pipe(Effect.map((row) => row?.role ?? undefined));
+/**
+ * Whether Function Compute cannot use the role yet. A new role takes a moment to
+ * reach it. A caller without permission does not get it by waiting, so that
+ * fails at once. An `AccessDenied` that says neither counts as a delay only for
+ * a role this deployment created or gave its permissions.
+ */
+const rolePending = (staged: boolean) => (e: unknown) =>
+  e instanceof AliyunApiError &&
+  (e.reason === "RoleNotAssumable" ||
+    (staged && e.code === "AccessDenied" && e.reason === undefined));
 /** The role that takes the permissions of bindings, when the props name one. */
 const declaredRole = (p: FunctionProps) =>
   checked(() => {
@@ -201,25 +211,26 @@ export const functionProvider = provider(Function, (client) => ({
       const statements = bindings.flatMap((b) => b.data.policyStatements ?? []);
       const previous = output?.ramBinding;
       let ramBinding: Attributes["ramBinding"];
-      // The role has its permissions before the function first runs with it.
       if (statements.length) {
         const declared = yield* declaredRole(news);
-        const role =
-          declared ??
-          (yield* putRole(c, {
-            roleName: yield* physical(id + "-role", instanceId),
-            trust: trustServices("fc.aliyuncs.com"),
-            description: "Created by Alchemy for one Function Compute function",
-          }));
+        const roleName = declared?.roleName ?? (yield* physical(id + "-role", instanceId));
         ramBinding = {
-          roleName: role.roleName,
-          roleArn: role.arn,
-          policyName: previous?.policyName ?? (yield* physical(id + "-bindings", instanceId)),
+          roleName,
+          roleArn: declared?.arn ?? ramArn(yield* c.accountId, "role/" + roleName),
+          // A policy belongs to one role, so a change of roles never touches the old one's.
+          policyName:
+            previous?.roleName === roleName
+              ? previous.policyName
+              : (yield* physical(id + "-bindings", instanceId)) +
+                "-" +
+                sha256(roleName).slice(0, 8),
           managedRole: !declared,
         };
-        yield* grantBound(c, ramBinding, statements);
       }
-      const hadRole = Boolean(previous || olds?.role || olds?.ramRole);
+      // A create that failed halfway leaves a function that state does not know yet.
+      const live = output ?? (functionName ? undefined : yield* get(c, name));
+      const oldRole = live && (previous?.roleArn ?? olds?.ramRole?.arn ?? olds?.role);
+      const role = ramBinding?.roleArn ?? news.ramRole?.arn ?? news.role;
       const labels = Object.entries(tags).map(([Key, Value]) => ({
         Key,
         Value,
@@ -227,7 +238,7 @@ export const functionProvider = provider(Function, (client) => ({
       const payload = {
         ...fields,
         // An empty role takes the old one away. FC keeps a role left out of an update.
-        role: ramBinding?.roleArn ?? news.ramRole?.arn ?? news.role ?? (hadRole ? "" : undefined),
+        role: role ?? (oldRole ? "" : undefined),
         environmentVariables: {
           ...Object.assign({}, ...bindings.map((b) => envStrings(b.data.env))),
           ...Object.fromEntries(
@@ -246,49 +257,63 @@ export const functionProvider = provider(Function, (client) => ({
                 checksum: code.crc64Checksum,
               },
       };
-      if (output) {
-        yield* c.fc("UpdateFunction", "PUT", path + "/" + name, payload, z.unknown());
-        const remove = Object.keys(olds?.tags ?? {}).filter((k) => !Object.hasOwn(tags, k));
-        if (remove.length)
+      const write = whilePropagating(
+        c,
+        live
+          ? c.fc("UpdateFunction", "PUT", path + "/" + name, payload, z.unknown())
+          : c.fc(
+              "CreateFunction",
+              "POST",
+              path,
+              { ...payload, functionName: name, tags: labels },
+              z.unknown(),
+            ),
+        rolePending(role !== undefined && role !== oldRole),
+      );
+      const settle = Effect.gen(function* () {
+        const remove = live
+          ? Object.keys(olds?.tags ?? {}).filter((k) => !Object.hasOwn(tags, k))
+          : [];
+        if (live && remove.length)
           yield* c.fc("UntagResources", "DELETE", "/tags-v2", undefined, z.unknown(), {
             ResourceType: "function",
-            ResourceId: JSON.stringify([output.arn]),
+            ResourceId: JSON.stringify([live.arn]),
             TagKey: JSON.stringify(remove),
           });
-        if (labels.length)
+        if (live && labels.length)
           yield* c.fc(
             "TagResources",
             "POST",
             "/tags-v2",
             {
               ResourceType: "FUNCTION",
-              ResourceId: [output.arn],
+              ResourceId: [live.arn],
               Tag: labels,
             },
             z.unknown(),
           );
-      } else
-        yield* c.fc(
-          "CreateFunction",
-          "POST",
-          path,
-          { ...payload, functionName: name, tags: labels },
-          z.unknown(),
+        const result = yield* poll(
+          "FC function deployment",
+          get(c, name),
+          (r) => !!r && r.state !== "Pending" && r.lastUpdateStatus !== "InProgress",
         );
-      const result = yield* poll(
-        "FC function deployment",
-        get(c, name),
-        (r) => !!r && r.state !== "Pending" && r.lastUpdateStatus !== "InProgress",
-      );
-      if (!result || result.state === "Failed" || result.lastUpdateStatus === "Failed")
-        return yield* invalid("FC function deployment failed");
-      // Take permissions away only after the function stopped using them.
-      if (previous) {
-        if (!ramBinding) yield* revokeBound(c, previous);
-        else if (previous.roleName !== ramBinding.roleName) yield* detachBound(c, previous);
-        if (previous.managedRole && previous.roleName !== ramBinding?.roleName)
-          yield* removeRole(c, previous.roleName);
-      }
+        if (!result || result.state === "Failed" || result.lastUpdateStatus === "Failed")
+          return yield* invalid("FC function deployment failed");
+        return result;
+      });
+      const result = yield* ramBinding
+        ? withPermissions(c, {
+            next: ramBinding,
+            previous,
+            statements,
+            write,
+            settle,
+            liveRole: liveRole(c, name),
+          })
+        : Effect.andThen(write, settle);
+      // The function no longer uses the old role or policy.
+      if (previous && previous.policyName !== ramBinding?.policyName)
+        yield* removePermissions(c, previous, ramBinding?.roleName);
       return ramBinding ? { ...result, ramBinding } : result;
     }),
   delete: ({ output }) =>
@@ -297,8 +322,6 @@ export const functionProvider = provider(Function, (client) => ({
       yield* optional(
         c.fc("DeleteFunction", "DELETE", path + "/" + output.functionName, undefined, z.unknown()),
       );
-      if (!output.ramBinding) return;
-      yield* revokeBound(c, output.ramBinding);
-      if (output.ramBinding.managedRole) yield* removeRole(c, output.ramBinding.roleName);
+      if (output.ramBinding) yield* removePermissions(c, output.ramBinding);
     }),
 }));

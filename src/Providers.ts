@@ -21,6 +21,9 @@ import {
 import { recordProvider, setProvider, adapterLayer } from "./DNS/index.js";
 import {
   accessKeyProvider,
+  groupMembershipProvider,
+  groupPolicyAttachmentProvider,
+  groupProvider as userGroupProvider,
   policyProvider,
   rolePolicyAttachmentProvider,
   roleProvider,
@@ -51,6 +54,9 @@ export const resources = Layer.mergeAll(
   userProvider,
   accessKeyProvider,
   userPolicyAttachmentProvider,
+  userGroupProvider,
+  groupPolicyAttachmentProvider,
+  groupMembershipProvider,
   ossBindings,
   fcBindings,
 );

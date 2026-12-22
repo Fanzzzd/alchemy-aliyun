@@ -2,6 +2,7 @@ import { Resource } from "alchemy/Resource";
 import { Effect, Redacted } from "effect";
 import { z } from "zod";
 import { optional, provider, replacement } from "../Lifecycle.js";
+import { isUnknownEntity, whilePropagating } from "../Propagation.js";
 import type { Client } from "../Protocol/client.js";
 
 export interface AccessKeyProps {
@@ -68,11 +69,11 @@ export const accessKeyProvider = provider(AccessKey, (client) => ({
         yield* setStatus(c, output, wanted);
         return { ...output, status: wanted };
       }
-      const { AccessKey: row } = yield* c.rpc(
-        "ram",
-        "CreateAccessKey",
-        { UserName: userName },
-        created,
+      // RAM refuses a user it does not know yet before it creates anything.
+      const { AccessKey: row } = yield* whilePropagating(
+        c,
+        c.rpc("ram", "CreateAccessKey", { UserName: userName }, created),
+        isUnknownEntity,
       );
       const key = {
         userName,

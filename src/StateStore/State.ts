@@ -14,6 +14,7 @@ import { configureBucket } from "../OSS/Bucket.js";
 import { optional } from "../Lifecycle.js";
 import { invalid, retryTransient } from "../Errors.js";
 import { sha256 } from "../Protocol/common.js";
+import { claim, folderOf, MUTEX_PREFIX } from "./Ownership.js";
 import { randomUUID } from "node:crypto";
 
 export interface StateOptions {
@@ -24,8 +25,6 @@ export interface StateOptions {
   encryption?: StateEncryptionService | Redacted.Redacted<string>;
   credentials?: Credentials;
 }
-/** Keys of the objects that serialize writes to one state key. */
-export const MUTEX_PREFIX = ".alchemy-mutex/";
 /** The bucket that holds state: the one named, or one per account and region. */
 export const stateBucketName = (c: Client, options: Pick<StateOptions, "bucketName">) =>
   options.bucketName
@@ -163,7 +162,7 @@ export function bucketObjects(c: Client, bucket: string): BucketObjects {
 // Versioning or an incompatible endpoint can disable create-only PUT. Probe a
 // disposable key before trusting the store with a deployment lease.
 export const verifyConditions = Effect.fn(function* (o: BucketObjects, prefix: string) {
-  const key = [prefix, ".probe-" + randomUUID()].filter(Boolean).join("/");
+  const key = folderOf(prefix) + ".probe-" + randomUUID();
   const probe = Effect.gen(function* () {
     const first = yield* o.write(key, "first", { ifAbsent: true });
     const fail = new StateStoreError({
@@ -186,10 +185,12 @@ export const makeOssState = (options: StateOptions = {}) =>
     const objects = Effect.gen(function* () {
       const c = yield* client(options.region);
       const b = yield* stateBucketName(c, options);
-      if (options.autoBootstrap && !(yield* optional(c.oss(b, "GET", { bucketInfo: "" }))))
-        yield* configureBucket(c, b, {}, true);
+      const create =
+        options.autoBootstrap && !(yield* optional(c.oss(b, "GET", { bucketInfo: "" })));
+      if (create) yield* configureBucket(c, b, {}, true);
       const store = bucketObjects(c, b);
       yield* verifyConditions(store, options.prefix ?? "alchemy");
+      if (create) yield* claim(c, b, options.prefix ?? "");
       return store;
     });
     return yield* makeBucketState({

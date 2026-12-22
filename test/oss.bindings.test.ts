@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { Effect, type Layer } from "effect";
+import { createHash } from "node:crypto";
 import * as Aliyun from "../src/index.ts";
-import { inCloud, nodeFunction, type World } from "./world.ts";
+import { inCloud, nodeFunction, text, type World } from "./world.ts";
 
 const { OSS, FC } = Aliyun;
 const uploads = { bucketName: "uploads-test" };
 const archive = { bucketName: "archive-test" };
-const denied = expect.objectContaining({ status: 403, code: "AccessDenied" });
+const denied: unknown = expect.objectContaining({ status: 403, code: "AccessDenied" });
 
 /** Deploy a function that runs as a role of its own, with the bindings `bind` asks for. */
 const deployApp = <A>(
@@ -31,6 +32,12 @@ const deployApp = <A>(
       );
     }),
   );
+/** Bind an operation, and get the request that tries it. */
+type Attempt<Options, Args extends unknown[] = []> = (
+  bucket: Aliyun.OSS.BucketTarget,
+  options?: Options,
+  ...args: Args
+) => Effect.Effect<Effect.Effect<unknown, unknown>, never, Layer.Success<typeof OSS.bindings>>;
 const seed = (w: World, bucketName: string, key: string, body: string) =>
   w.cloud.buckets.get(bucketName)?.objects.set(key, body);
 const fetched = (url: string, init?: RequestInit) =>
@@ -128,34 +135,12 @@ describe("GetObject", () => {
     }),
   );
   it(
-    "fails with a typed error when the key does not exist",
-    deployed(async (w) => {
-      const tag = await w.runIn(
-        "app",
-        Effect.gen(function* () {
-          const get = yield* OSS.GetObject(uploads);
-          return yield* get({ key: "missing" }).pipe(
-            Effect.as("found"),
-            Effect.catchTag("AliyunNotFoundError", (e) => Effect.succeed(e.code)),
-          );
-        }),
-      );
-      expect(tag).toBe("NoSuchKey");
-    }),
-  );
-  it(
-    "may read and list its bucket and nothing else",
+    "may read objects of its bucket and nothing else",
     deployed(async (w) => {
       expect(w.grantsOf("app")).toEqual([
         { Effect: "Allow", Action: ["oss:GetObject"], Resource: ["acs:oss:*:*:uploads-test/*"] },
-        { Effect: "Allow", Action: ["oss:ListObjects"], Resource: ["acs:oss:*:*:uploads-test"] },
       ]);
-      expect(await permitted(w, uploads)).toEqual([
-        "GetObject",
-        "HeadObject",
-        "ListObjectsV2",
-        "PresignGetObject",
-      ]);
+      expect(await permitted(w, uploads)).toEqual(["GetObject", "HeadObject", "PresignGetObject"]);
       expect(await permitted(w, archive)).toEqual([]);
       expect(w.cloud.decisions).toContainEqual({
         caller: expect.stringContaining("role"),
@@ -169,7 +154,7 @@ describe("GetObject", () => {
 
 describe("HeadObject", () => {
   it(
-    "describes an object without its body, and tells a missing key from a denied one",
+    "describes an object without its body, and may read its bucket and nothing else",
     inCloud(async (w) => {
       await deployApp(w, (b) => OSS.HeadObject(b.uploads));
       seed(w, "uploads-test", "note.txt", "hello");
@@ -185,19 +170,183 @@ describe("HeadObject", () => {
       expect(await head(uploads, "note.txt")).toMatchObject({
         success: { key: "note.txt", contentLength: 5, metadata: {} },
       });
-      expect(await head(uploads, "missing")).toMatchObject({
-        failure: { _tag: "AliyunNotFoundError", code: "NoSuchKey" },
-      });
       expect(await head(archive, "note.txt")).toMatchObject({
         failure: { _tag: "AliyunApiError", status: 403, code: "AccessDenied" },
       });
-      expect(await permitted(w, uploads)).toEqual([
-        "GetObject",
-        "HeadObject",
-        "ListObjectsV2",
-        "PresignGetObject",
-      ]);
+      expect(w.grantsOf("app").flatMap((s) => s.Action)).toEqual(["oss:GetObject"]);
+      expect(await permitted(w, uploads)).toEqual(["GetObject", "HeadObject", "PresignGetObject"]);
       expect(await permitted(w, archive)).toEqual([]);
+    }),
+  );
+});
+
+describe("includeListObjects", () => {
+  const reads: Record<string, Attempt<Aliyun.OSS.ListingOption>> = {
+    GetObject: (bucket, options) =>
+      Effect.map(OSS.GetObject(bucket, options), (get) => get({ key: "missing" })),
+    HeadObject: (bucket, options) =>
+      Effect.map(OSS.HeadObject(bucket, options), (head) => head({ key: "missing" })),
+  };
+  it.each(Object.keys(reads))(
+    "lets %s list the bucket and tell a missing key from a denied one, only when asked",
+    (name) =>
+      inCloud(async (w) => {
+        const attempt = () => w.runIn("app", Effect.flatMap(reads[name](uploads), Effect.flip));
+        const listing = {
+          Effect: "Allow",
+          Action: ["oss:ListObjects"],
+          Resource: ["acs:oss:*:*:uploads-test"],
+        };
+        for (const options of [undefined, {}, { includeListObjects: false }]) {
+          await deployApp(w, (b) => reads[name](b.uploads, options));
+          expect(w.grantsOf("app")).not.toContainEqual(listing);
+          expect(await permitted(w, uploads)).not.toContain("ListObjectsV2");
+          expect(await attempt()).toEqual(denied);
+        }
+        await deployApp(w, (b) => reads[name](b.uploads, { includeListObjects: true }));
+        expect(w.grantsOf("app")).toEqual([
+          { Effect: "Allow", Action: ["oss:GetObject"], Resource: ["acs:oss:*:*:uploads-test/*"] },
+          listing,
+        ]);
+        expect(await permitted(w, uploads)).toContain("ListObjectsV2");
+        expect(await permitted(w, archive)).toEqual([]);
+        expect(await attempt()).toMatchObject({ _tag: "AliyunNotFoundError", code: "NoSuchKey" });
+      })(),
+  );
+});
+
+describe("versioned", () => {
+  /** Every operation that can name a version, what it may need on top, and what it answers. */
+  const operations: Record<
+    string,
+    { action: string; run: Attempt<Aliyun.OSS.VersionedOption, [versionId?: string]> }
+  > = {
+    GetObject: {
+      action: "oss:GetObjectVersion",
+      run: (bucket, options, versionId) =>
+        Effect.map(OSS.GetObject(bucket, options), (get) =>
+          Effect.map(get({ key: "a", versionId }), (r) => text(r.body)),
+        ),
+    },
+    HeadObject: {
+      action: "oss:GetObjectVersion",
+      run: (bucket, options, versionId) =>
+        Effect.map(OSS.HeadObject(bucket, options), (head) =>
+          Effect.map(head({ key: "a", versionId }), (r) => contentOf.get(r.etag)),
+        ),
+    },
+    PresignGetObject: {
+      action: "oss:GetObjectVersion",
+      run: (bucket, options, versionId) =>
+        Effect.map(OSS.PresignGetObject(bucket, options), (presign) =>
+          Effect.flatMap(presign({ key: "a", versionId }), (url) =>
+            Effect.tryPromise({
+              try: async () => {
+                const response = await fetch(url);
+                const body = await response.text();
+                if (response.ok) return body;
+                throw { status: response.status, code: JSON.parse(body).Code };
+              },
+              catch: (e) => e,
+            }),
+          ),
+        ),
+    },
+    CopyObject: {
+      action: "oss:GetObjectVersion",
+      run: (bucket, options, sourceVersionId) =>
+        Effect.map(OSS.CopyObject(bucket, archive, options), (copy) =>
+          Effect.map(copy({ sourceKey: "a", key: "copy", sourceVersionId }), (r) =>
+            contentOf.get(r.etag),
+          ),
+        ),
+    },
+    DeleteObject: {
+      action: "oss:DeleteObjectVersion",
+      run: (bucket, options, versionId) =>
+        Effect.map(OSS.DeleteObject(bucket, options), (remove) =>
+          Effect.as(remove({ key: "a", versionId }), versionId ? "old" : "new"),
+        ),
+    },
+  };
+  const contentOf = new Map(
+    ["old", "new"].map((s) => [createHash("md5").update(s).digest("hex"), s]),
+  );
+  it.each(Object.keys(operations))("lets %s name a version only when asked", (name) =>
+    inCloud(async (w) => {
+      const { action, run } = operations[name];
+      const deploy = (options?: Aliyun.OSS.VersionedOption) =>
+        deployApp(w, (b) => run(b.uploads, options));
+      const call = (versionId?: string) =>
+        w.runIn("app", Effect.flatten(run(uploads, undefined, versionId)));
+      await deploy();
+      const bucket = w.cloud.buckets.get("uploads-test");
+      if (!bucket) throw Error("No bucket");
+      bucket.versioning = "Enabled";
+      await w.runWith(
+        w.accountEnvironment,
+        Effect.gen(function* () {
+          const put = yield* OSS.PutObject(uploads);
+          expect(yield* put({ key: "a", body: "old" })).toHaveProperty("versionId");
+          yield* put({ key: "a", body: "new" });
+        }),
+      );
+      const [{ id }] = bucket.versions.get("a") ?? [];
+
+      expect(w.grantsOf("app").flatMap((s) => s.Action)).not.toContain(action);
+      w.cloud.decisions.length = 0;
+      await expect(call(id)).rejects.toEqual(denied);
+      expect(w.cloud.decisions.filter((d) => !d.allowed)).toEqual([
+        {
+          caller: expect.any(String),
+          action,
+          resource: "acs:oss:oss-cn-hongkong:123456:uploads-test/a",
+          allowed: false,
+        },
+      ]);
+      expect(bucket.versions.get("a")).toHaveLength(2);
+
+      await deploy({ versioned: true });
+      expect(w.grantsOf("app")).toContainEqual(
+        expect.objectContaining({
+          Action: expect.arrayContaining([action]),
+          Resource: ["acs:oss:*:*:uploads-test/*"],
+        }),
+      );
+      expect(await call(id)).toBe("old");
+      // A request without a version works the same with and without the option.
+      expect(await call()).toBe("new");
+      if (name === "DeleteObject") {
+        expect(bucket.versions.get("a")?.map((v) => v.object?.bytes.toString())).toEqual([
+          "new",
+          undefined,
+        ]);
+        expect(bucket.objects.has("a")).toBe(false);
+      }
+    })(),
+  );
+  it(
+    "keeps the grants of one bucket bound with and without the option",
+    inCloud(async (w) => {
+      await deployApp(w, (b) =>
+        Effect.all([
+          OSS.GetObject(b.uploads, { versioned: true, includeListObjects: true }),
+          OSS.GetObject(b.uploads),
+          OSS.CopyObject(b.archive, b.uploads, { versioned: true }),
+          OSS.CopyObject(b.archive, b.uploads),
+        ]),
+      );
+      const granted = w
+        .grantsOf("app")
+        .flatMap((s) => [s.Action].flat().map((a) => a + " " + String(s.Resource)));
+      expect(granted.toSorted()).toEqual([
+        "oss:GetObject acs:oss:*:*:archive-test/*",
+        "oss:GetObject acs:oss:*:*:uploads-test/*",
+        "oss:GetObjectVersion acs:oss:*:*:archive-test/*",
+        "oss:GetObjectVersion acs:oss:*:*:uploads-test/*",
+        "oss:ListObjects acs:oss:*:*:uploads-test",
+        "oss:PutObject acs:oss:*:*:uploads-test/*",
+      ]);
     }),
   );
 });
