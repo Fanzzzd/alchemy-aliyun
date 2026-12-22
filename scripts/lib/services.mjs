@@ -1,9 +1,11 @@
 // Working copies of KMS, Message Service, Log Service, Certificate Management Service and
-// Container Registry, as far as this package uses them. The protocol audit and the tests
-// run the package against them. They follow the documentation in official.mjs, keep what
-// they are given, and share no code with src/.
+// Container Registry, as far as this package uses them. network.mjs has those of Virtual
+// Private Cloud, security groups, KVStore and Alibaba Cloud DNS. The protocol audit and the tests run the
+// package against them. They follow the documentation in official.mjs, keep what they are
+// given, and share no code with src/.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { gzipSync } from "node:zlib";
+import { emulateNetwork } from "./network.mjs";
 import { mnsOperation, projectOf, rpcNeeds, slsOperation } from "./official.mjs";
 import { readLogGroup, unpackLz4 } from "./wire.mjs";
 
@@ -58,8 +60,10 @@ export function emulateServices({ region, account }) {
   const settings = {
     /** Most items KMS and CAS put on a page, whatever a request asks for. */
     pageSize: 100,
-    /** How often a new project, logstore, queue or key still answers as if it were not there. */
+    /** How often a new project, logstore, queue or domain still answers as if it were not there. */
     hiddenReads: 0,
+    /** How often something in a network, or an instance of KVStore, still shows its last change. */
+    pendingReads: 0,
     /** The codes of messages of a batch that Message Service does not take, by their index. */
     refusedMessages: /** @type {Record<number, string>} */ ({}),
     /** Whether Log Service gives up on a search before it is through. */
@@ -97,6 +101,8 @@ export function emulateServices({ region, account }) {
     const limit = Math.min(Number(size), settings.pageSize);
     return rows.slice((Number(number) - 1) * limit, Number(number) * limit);
   };
+
+  const network = emulateNetwork({ settings, next, page, refuse });
 
   // Key Management Service -------------------------------------------------------------------
   const keyOf = (name) => {
@@ -712,6 +718,7 @@ export function emulateServices({ region, account }) {
   };
 
   /** @typedef {{ status: number, body: string | Uint8Array | null, headers?: Record<string, string> }} Answer */
+  const rpc = { kms, cas, cr, ...network.tables };
   const isXml = (service) => service === "mns";
   /** An error the way each service writes it. @returns {Answer} */
   const failure = (service, status, code) => {
@@ -757,10 +764,18 @@ export function emulateServices({ region, account }) {
     certificates,
     namespaces,
     repositories,
+    net: network.net,
+    rules: network.rules,
+    caches: network.caches,
+    domains: network.domains,
+    dns: network.dns,
     addKey,
     failure,
-    /** Whether this file has the service of an operation. @param {string} service */
-    has: (service) => /^(?:kms|cas|cr)$/.test(service),
+    /** Whether there is a working copy of an RPC service. @param {string} service */
+    has: (service) => Object.hasOwn(rpc, service),
+    /** The full name of a resource. DNS is the same in every region. */
+    arnOf: (service, resource) =>
+      service === "alidns" ? `acs:alidns::${account}:${resource}` : arn(service, resource),
     /**
      * The permissions an RPC request needs. Some name their target by an ID.
      * @param {string} service
@@ -773,6 +788,9 @@ export function emulateServices({ region, account }) {
         const [id] = guardedOr(() => sealedWith(form.CiphertextBlob), ["?"]);
         known.KeyId = id;
       }
+      if (service === "alidns") known.DomainName ??= network.dns.get(form.RecordId)?.DomainName;
+      if (service === "vpc")
+        known.RouteTableId ??= network.net.get(form.RouteEntryId)?.RouteTableId;
       if (action.endsWith("Alias")) known.KeyId ??= aliases.get(form.AliasName)?.KeyId;
       known.EncryptionKeyId ??= secrets.get(form.SecretName)?.EncryptionKeyId;
       // RAM checks the key itself, also when the request names it by an alias.
@@ -788,7 +806,7 @@ export function emulateServices({ region, account }) {
       return rpcNeeds(service, action, known);
     },
     /**
-     * Answer a request to KMS, CAS or CR.
+     * Answer a request to one of the RPC services.
      * @param {string} service
      * @param {string} action
      * @param {Record<string, string>} form
@@ -796,7 +814,7 @@ export function emulateServices({ region, account }) {
      */
     rpc: (service, action, form) =>
       guarded(service, () => {
-        const data = { kms, cas, cr }[service][action](form) ?? {};
+        const data = rpc[service][action](form) ?? {};
         const accepted = service === "cr" ? { IsSuccess: true, Code: "success" } : {};
         return { status: 200, body: JSON.stringify({ RequestId: "mock", ...accepted, ...data }) };
       }),

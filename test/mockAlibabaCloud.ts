@@ -7,6 +7,7 @@ import {
   mnsOperation,
   operationOf,
   ossOperation,
+  parameterProblems,
   projectOf,
   protocolProblems,
   slsOperation,
@@ -27,6 +28,11 @@ const tagRequest = z.strictObject({
   ResourceType: z.literal("FUNCTION"),
   ResourceId: z.tuple([z.string()]),
   Tag: labels,
+});
+/** The configuration of a trigger for the events of a bucket, with nothing left out. */
+const eventSource = z.strictObject({
+  events: z.array(z.string().regex(/^oss:Object\w+:(?:\w+|\*)$/)).min(1),
+  filter: z.strictObject({ key: z.strictObject({ prefix: z.string(), suffix: z.string() }) }),
 });
 const endpoint = "123456.cn-hongkong.fc.aliyuncs.com";
 const REGION = "cn-hongkong";
@@ -92,10 +98,7 @@ export async function mockAlibabaCloud() {
   const hosts: string[] = [];
   const buckets = new Map<string, Bucket>();
   const fc = new Map<string, Row>(),
-    dns = new Map<string, Form>(),
-    net = new Map<string, Form>(),
     db = new Map<string, Form>();
-  const rules = new Map<string, Form[]>();
   const tokens = new Map<string, string>();
   const faults = new Map<
     string,
@@ -122,8 +125,10 @@ export async function mockAlibabaCloud() {
     secret: randomUUID(),
   };
   const ram = mockRam(root, id);
-  /** KMS, Message Service, Log Service, certificates and Container Registry. */
+  /** Every service but Object Storage Service, Function Compute, RAM and RDS. */
   const services = emulateServices({ region: REGION, account: ACCOUNT });
+  const { net, dns }: Record<"net" | "dns", Map<string, Form>> = services;
+  const rules: Map<string, Form[]> = services.rules;
   const settings = {
     ignoreConditions: false,
     vpcRegion: "cn-hongkong",
@@ -477,6 +482,33 @@ export async function mockAlibabaCloud() {
       ALIBABA_CLOUD_SECURITY_TOKEN: session.token,
     };
   };
+  /** What Function Compute has against a trigger for the events of a bucket. */
+  function eventSourceProblem(functionName: string, trigger: Row, action: string) {
+    if (!fc.has("/2023-03-30/functions/" + functionName)) return "FunctionNotFound";
+    const [, bucket] =
+      /^acs:oss:cn-hongkong:123456:([a-z0-9-]+)$/.exec(String(trigger.sourceArn)) ?? [];
+    if (!bucket || !buckets.has(bucket)) return "InvalidSourceArn";
+    const role = ram.roleOf(String(trigger.invocationRole));
+    // Function Compute checks at once whether the bucket can take on the role.
+    if (!ram.roles.has(role) || !ram.trusts(role, "Service", "oss.aliyuncs.com"))
+      return "InvalidInvocationRole";
+    const config = eventSource.parse(JSON.parse(String(trigger.triggerConfig)));
+    if (action !== "CreateTrigger") return;
+    const { prefix, suffix } = config.filter.key;
+    for (const other of fc.values()) {
+      if (other.triggerType !== "oss" || other.sourceArn !== trigger.sourceArn) continue;
+      const theirs = eventSource.parse(JSON.parse(String(other.triggerConfig)));
+      const { prefix: start, suffix: end } = theirs.filter.key;
+      const either = (a: string, b: string, part: "startsWith" | "endsWith") =>
+        a[part](b) || b[part](a);
+      if (
+        theirs.events.some((event) => config.events.includes(event)) &&
+        either(start, prefix, "startsWith") &&
+        either(end, suffix, "endsWith")
+      )
+        return "OverlappingEventSource";
+    }
+  }
   function roa(action: string, url: URL, p: Row, res: ServerResponse, method: string) {
     const path = url.pathname;
     if (/(Alias|AsyncInvokeConfig|ConcurrencyConfig)$/.test(action))
@@ -554,7 +586,11 @@ export async function mockAlibabaCloud() {
       )
     )
       return fail(res, 400, "CNameNotConfigured");
-    if (p.triggerConfig) {
+    const oss = p.triggerType === "oss" || current?.triggerType === "oss";
+    if (kind === "Trigger" && oss && !/^(?:Get|Delete)/.test(action)) {
+      const problem = eventSourceProblem(path.split("/")[3], { ...current, ...p }, action);
+      if (problem) return fail(res, 400, problem);
+    } else if (p.triggerConfig) {
       const config = json.parse(JSON.parse(String(p.triggerConfig)));
       if ("jwtConfig" in config) return fail(res, 400, "InvalidJwtConfig");
       if (config.authType === "jwt") json.parse(JSON.parse(z.string().parse(config.authConfig)));
@@ -591,45 +627,6 @@ export async function mockAlibabaCloud() {
   function rpc(action: string, p: Form, res: ServerResponse) {
     const ok = (data: unknown = {}) => res.end(JSON.stringify(data));
     if (action === "GetCallerIdentity") return ok({ AccountId: "123456" });
-    if (action === "DescribeDomains")
-      return ok({
-        Domains: {
-          Domain: [{ DomainName: "app" }, { DomainName: "example.app" }],
-        },
-        TotalCount: 2,
-      });
-    if (action === "DescribeDomainRecords" && p.SearchMode !== "COMBINATION")
-      return fail(res, 400, "InvalidSearchMode");
-    if (action === "DescribeDomainRecords")
-      return ok({
-        DomainRecords: {
-          Record: [...dns.values()].filter(
-            (r) => r.DomainName === p.DomainName && r.RR === p.RRKeyWord && r.Type === p.Type,
-          ),
-        },
-        TotalCount: dns.size,
-      });
-    if (
-      (action === "AddDomainRecord" || action === "UpdateDomainRecord") &&
-      [...dns.values()].some(
-        (r) =>
-          r.DomainName === (p.DomainName ?? dns.get(p.RecordId)?.DomainName) &&
-          ["RR", "Type", "Value", "TTL", "Line", "Priority"].every((k) => r[k] === p[k]),
-      )
-    )
-      return fail(res, 400, "DomainRecordDuplicate");
-    if (action === "AddDomainRecord") {
-      const RecordId = id();
-      dns.set(RecordId, { ...p, RecordId });
-      return ok({ RecordId });
-    }
-    if (p.RecordId) {
-      const r = dns.get(p.RecordId);
-      if (!r) return fail(res, 400, "DomainRecordNotBelongToUser");
-      if (action === "DeleteDomainRecord") dns.delete(p.RecordId);
-      if (action === "UpdateDomainRecord") Object.assign(r, p);
-      return ok(r);
-    }
     if (action === "CreateDBInstance") {
       scaling.parse(JSON.parse(p.ServerlessConfig));
       const DBInstanceId = tokens.get(p.ClientToken) ?? "db-" + id();
@@ -781,59 +778,6 @@ export async function mockAlibabaCloud() {
       } else Object.assign(r, p);
       return ok();
     }
-    for (const kind of ["Vpc", "VSwitch", "SecurityGroup"]) {
-      const field = kind + "Id";
-      if (action === "Create" + kind) {
-        const key = tokens.get(p.ClientToken) ?? kind + id();
-        tokens.set(p.ClientToken, key);
-        net.set(key, { ...p, [field]: key, Status: "Available" });
-        return ok({ [field]: key });
-      }
-      const plural = kind === "VSwitch" ? "VSwitches" : kind + "s";
-      if (action === "Describe" + plural) {
-        const key = p.SecurityGroupIds
-          ? z.array(z.string()).parse(JSON.parse(p.SecurityGroupIds))[0]
-          : p[field];
-        const row = net.get(key);
-        return ok({ [plural]: { [kind]: row ? [row] : [] } });
-      }
-      if (action === "Modify" + kind + "Attribute") {
-        Object.assign(net.get(p[field]) ?? {}, p);
-        return ok();
-      }
-      if (action === "Delete" + kind) {
-        net.delete(p[field]);
-        return ok();
-      }
-    }
-    const current = rules.get(p.SecurityGroupId) ?? [];
-    if (action === "DescribeSecurityGroupAttribute")
-      return ok({ Permissions: { Permission: current } });
-    const sameRule = (r: Form) =>
-      r.PortRange === p.PortRange &&
-      r.IpProtocol === p.IpProtocol &&
-      r.SourceCidrIp === p.SourceCidrIp;
-    if (action === "AuthorizeSecurityGroup") {
-      if (current.some(sameRule)) return fail(res, 400, "InvalidPermission.Duplicate");
-      rules.set(p.SecurityGroupId, [
-        ...current,
-        {
-          ...p,
-          Policy: p.Policy === "drop" ? "Drop" : "Accept",
-          Direction: "ingress",
-        },
-      ]);
-      return ok();
-    }
-    if (action === "RevokeSecurityGroup") {
-      rules.set(
-        p.SecurityGroupId,
-        current.filter(
-          (r) => !sameRule(r) || r.Priority !== p.Priority || r.Policy.toLowerCase() !== p.Policy,
-        ),
-      );
-      return ok();
-    }
     return fail(res, 400, "UnexpectedAction");
   }
   /** Send an answer the way its service writes it. */
@@ -949,12 +893,12 @@ export async function mockAlibabaCloud() {
         return roa(action, url, body ? json.parse(JSON.parse(body)) : {}, res, method);
       }
       const form = Object.fromEntries(new URLSearchParams(body));
+      const [unknown] = parameterProblems({ ...wire, host: meant }, region);
+      if (unknown) return fail(res, 400, "InvalidParameter", unknown);
       if (services.has(service)) {
         const permitted = services
           .needsOf(service, action, form)
-          .every((need) =>
-            allowed(identity, need.action, `acs:${service}:${REGION}:${ACCOUNT}:${need.resource}`),
-          );
+          .every((need) => allowed(identity, need.action, services.arnOf(service, need.resource)));
         if (!permitted) return fail(res, 403, "Forbidden.NoPermission");
         return give(res, services.rpc(service, action, form));
       }

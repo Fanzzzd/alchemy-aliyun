@@ -6,7 +6,7 @@ import { Effect, Option, Redacted } from "effect";
 import { z } from "zod";
 import { parseAcsArn, ramArn, slsArn } from "../Arn.js";
 import { physical, provider, optional, replacement, withBindings } from "../Lifecycle.js";
-import { AliyunApiError, checked, invalid, poll } from "../Errors.js";
+import { checked, invalid, poll } from "../Errors.js";
 import { whilePropagating } from "../Propagation.js";
 import type { Client } from "../Protocol/client.js";
 import { sha256 } from "../Protocol/common.js";
@@ -17,6 +17,7 @@ import {
   policyNameFor,
   removeAllPermissions,
   removePermissions,
+  rolePending,
   withPermissions,
   type FunctionPermissions,
 } from "./permissions.js";
@@ -118,6 +119,10 @@ type Attributes = Omit<z.infer<typeof schema>, "functionArn" | "codeChecksum"> &
   /** The RAM policy, and possibly the role, that bindings created. */
   ramBinding?: FunctionPermissions;
 };
+/**
+ * A function of Function Compute 3.0. It is also a host for runtime bindings, whose
+ * permissions go into one policy on the role it runs as.
+ */
 export type Function = Resource<"Aliyun.FC.Function", FunctionProps, Attributes, FunctionBinding>;
 export const Function = Resource<Function>("Aliyun.FC.Function");
 const zip = (s: string | Uint8Array) =>
@@ -175,16 +180,6 @@ const settledOn = (c: Client, name: string, role: string) =>
         ["Successful", "Failed"].includes(row.lastUpdateStatus ?? ""),
     ),
   );
-/**
- * Whether Function Compute cannot use the role yet. A new role takes a moment to
- * reach it. A caller without permission does not get it by waiting, so that
- * fails at once. An `AccessDenied` that says neither counts as a delay only for
- * a role this deployment created or gave its permissions.
- */
-const rolePending = (staged: boolean) => (e: unknown) =>
-  e instanceof AliyunApiError &&
-  (e.reason === "RoleNotAssumable" ||
-    (staged && e.code === "AccessDenied" && e.reason === undefined));
 /** The role that takes the permissions of bindings, when the props name one. */
 const declaredRole = (p: Pick<FunctionProps, "role" | "ramRole">) =>
   checked(() => {

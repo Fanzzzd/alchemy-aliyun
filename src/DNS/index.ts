@@ -9,6 +9,14 @@ import { provider, optional, replacement } from "../Lifecycle.js";
 import type { Client } from "../Protocol/client.js";
 import { invalid } from "../Errors.js";
 
+export * from "./Domain.js";
+export * from "./DescribeDomainRecords.js";
+export * from "./DescribeDomainRecordsHttp.js";
+export * from "./AddDomainRecord.js";
+export * from "./AddDomainRecordHttp.js";
+export * from "./bindings.js";
+export type { DomainRef, DomainTarget } from "./api.js";
+
 const row = z.object({
   RecordId: z.string(),
   DomainName: z.string(),
@@ -95,6 +103,10 @@ const attrs = (c: Client, r: z.infer<typeof row>) => ({
   ttl: r.TTL,
 });
 type Attributes = ReturnType<typeof attrs>;
+/**
+ * One record of a domain in Alibaba Cloud DNS. Without a `zone` it goes to the longest
+ * domain of the account that its name ends with.
+ */
 export type Record = Resource<"Aliyun.DNS.Record", RecordProps, Attributes>;
 export const Record = Resource<Record>("Aliyun.DNS.Record");
 const get = Effect.fn(function* (c: Client, RecordId: string) {

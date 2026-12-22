@@ -23,6 +23,7 @@ const bindings = Layer.mergeAll(
   Aliyun.MNS.bindings,
   Aliyun.SLS.bindings,
   Aliyun.CR.bindings,
+  Aliyun.DNS.bindings,
 );
 export type Bindings = Layer.Success<typeof bindings>;
 
@@ -164,6 +165,18 @@ export const failure = (w: World, stack: Parameters<World["deploy"]>[0]) =>
     () => "deployed",
     (e: unknown) => String(e),
   );
+/** Every role with its policies, and every statement of every policy. */
+export const permissions = (w: World) => ({
+  roles: Object.fromEntries(
+    [...w.cloud.ram.roles].map(([name, role]) => [name, [...role.attached].toSorted()]),
+  ),
+  policies: Object.fromEntries(
+    [...w.cloud.ram.policies].map(([name, policy]) => [
+      name,
+      JSON.parse(policy.versions.find((v) => v.IsDefaultVersion)?.PolicyDocument ?? "").Statement,
+    ]),
+  ),
+});
 export const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 /** The least a function needs to deploy. */
 export const nodeFunction = {

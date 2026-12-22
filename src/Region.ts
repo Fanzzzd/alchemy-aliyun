@@ -31,6 +31,12 @@ export const endpointHost = {
   alidns: () => "alidns.aliyuncs.com",
   /** ApsaraDB RDS. The central host takes the region as a parameter. */
   rds: () => "rds.aliyuncs.com",
+  /**
+   * Tair, the Redis-compatible KVStore, by region. The host without a region serves
+   * `cn-hangzhou` and its finance cloud, which have none of their own.
+   */
+  kvstore: (r: string) =>
+    /^cn-hangzhou(?:-finance)?$/.test(r) ? "r-kvstore.aliyuncs.com" : `r-kvstore.${r}.aliyuncs.com`,
   /** Virtual Private Cloud, by region. */
   vpc: (r: string) => `vpc.${r}.aliyuncs.com`,
   /** Elastic Compute Service, by region. It also serves security groups. */

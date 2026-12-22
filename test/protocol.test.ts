@@ -273,7 +273,12 @@ it("only retries ambiguous server errors for idempotent requests", () =>
         }
         expect(cloud.actions.filter((a) => a === "AddDomainRecord")).toHaveLength(3);
         cloud.faults.set("CreateVpc", [500]);
-        yield* c.rpc("vpc", "CreateVpc", { ClientToken: "idempotent" }, z.unknown());
+        yield* c.rpc(
+          "vpc",
+          "CreateVpc",
+          { RegionId: c.region, ClientToken: "idempotent" },
+          z.unknown(),
+        );
         expect(cloud.actions.filter((a) => a === "CreateVpc")).toHaveLength(2);
         cloud.faults.set("GetFunction", [504]);
         expect(
@@ -500,7 +505,12 @@ it("retries 400 throttling and transport failures only for safe operations", () 
         expect(yield* c.accountId).toBe("123456");
         expect(cloud.actions).toHaveLength(2);
         cloud.faults.set("CreateVpc", ["disconnect"]);
-        yield* c.rpc("vpc", "CreateVpc", { ClientToken: "once" }, z.object({ VpcId: z.string() }));
+        yield* c.rpc(
+          "vpc",
+          "CreateVpc",
+          { RegionId: c.region, ClientToken: "once" },
+          z.object({ VpcId: z.string() }),
+        );
         expect(cloud.actions.filter((a) => a === "CreateVpc")).toHaveLength(2);
         cloud.faults.set("AddDomainRecord", ["disconnect"]);
         expect(
@@ -631,7 +641,12 @@ it("rejects misrouted requests, incorrect FC formats and missing DNS prerequisit
           yield* Effect.flip(
             c.rpc("alidns", "DescribeDomainRecords", { SearchMode: "EXACT" }, z.unknown()),
           ),
-        ).toMatchObject({ code: "InvalidSearchMode" });
+        ).toMatchObject({ code: "InvalidParameter" });
+        expect(
+          yield* Effect.flip(
+            c.rpc("vpc", "DescribeVpcs", { RegionId: c.region, VpcID: "vpc-1" }, z.unknown()),
+          ),
+        ).toMatchObject({ code: "InvalidParameter" });
         const record = {
           DomainName: "example.app",
           RR: "app",
@@ -648,7 +663,12 @@ it("rejects misrouted requests, incorrect FC formats and missing DNS prerequisit
         );
         expect(
           yield* Effect.flip(
-            c.rpc("alidns", "UpdateDomainRecord", { ...record, RecordId }, z.unknown()),
+            c.rpc(
+              "alidns",
+              "UpdateDomainRecord",
+              { ...record, DomainName: undefined, RecordId },
+              z.unknown(),
+            ),
           ),
         ).toMatchObject({ code: "DomainRecordDuplicate" });
       }).pipe(

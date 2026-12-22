@@ -6,7 +6,7 @@ import { z } from "zod";
 import type { AliyunRegion } from "../Region.js";
 import type { Client } from "../Protocol/client.js";
 import { encode } from "../Protocol/common.js";
-import { optional, provider, replacement } from "../Lifecycle.js";
+import { ifItFits, optional, provider, replacement } from "../Lifecycle.js";
 import { invalid, poll } from "../Errors.js";
 
 const category = z.enum(["serverless_basic", "serverless_standard"]);
@@ -54,6 +54,11 @@ interface Attributes {
   accountReady: boolean;
   databaseReady: boolean;
 }
+/**
+ * A serverless PostgreSQL instance of ApsaraDB RDS, with an account that owns a database. It
+ * has an address inside its VPC only, and is kept until `deletionProtection: false` is
+ * deployed.
+ */
 export type ServerlessPostgres = Resource<"Aliyun.RDS.ServerlessPostgres", Props, Attributes>;
 export const ServerlessPostgres = Resource<ServerlessPostgres>("Aliyun.RDS.ServerlessPostgres");
 const identityDefaults = {
@@ -235,6 +240,14 @@ const describe = Effect.fn(function* (c: Client, instanceId: string) {
   );
   return result?.Items.DBInstanceAttribute[0];
 });
+/** The instance to take over, if there is to be one. */
+const adoptable = Effect.fn(function* (c: Client, { adoptId, vpcId }: Props) {
+  if (!adoptId) return;
+  const row = yield* describe(c, adoptId);
+  return row && (row.VpcId ?? row.VPCId) === vpcId
+    ? row
+    : yield* invalid("Adopted RDS instance must belong to requested VPC");
+});
 function toAttributes(c: Client, id: string, p: Props, attr: Instance) {
   const config = defaults(p);
   const vpcHost = attr.ConnectionString,
@@ -300,9 +313,7 @@ export const postgresProvider = provider(ServerlessPostgres, (client) => ({
       const id = previous?.instanceId ?? olds.adoptId;
       if (!id) return;
       const c = yield* client(previous?.region ?? olds.region),
-        a = yield* describe(c, id);
-      if (!previous && (!a || (a.VpcId ?? a.VPCId) !== olds.vpcId))
-        return yield* invalid("Adopted RDS instance must belong to requested VPC");
+        a = yield* previous ? describe(c, id) : ifItFits(adoptable(c, olds));
       if (!a) return;
       const attrs = yield* toAttributes(c, id, olds, a);
       const { accountStatus, databaseStatus } = databaseResources(c, id, olds);
@@ -327,6 +338,9 @@ export const postgresProvider = provider(ServerlessPostgres, (client) => ({
         return yield* invalid("Invalid RDS capacity, storage or network allowlist");
       const c = yield* client(p.region),
         RegionId = c.region;
+      // One that fits is in `previous` by now. A new one in its place is not what was asked for.
+      if (!previous && (yield* adoptable(c, news)))
+        return yield* invalid(`Deploy again to adopt the RDS instance ${news.adoptId}`);
       const spec = {
         DBInstanceStorage: p.storageGb,
         DBInstanceStorageType: p.storageType,

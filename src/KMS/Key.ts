@@ -3,6 +3,7 @@ import { Effect } from "effect";
 import { z } from "zod";
 import { invalid } from "../Errors.js";
 import { optional, provider, replacement } from "../Lifecycle.js";
+import { OWNER } from "../OwnerTag.js";
 import { readBack } from "../Propagation.js";
 import type { Client } from "../Protocol/client.js";
 import type { AliyunRegion } from "../Region.js";
@@ -76,11 +77,6 @@ const get = (c: Client, keyId: string) =>
   optional(c.rpc("kms", "DescribeKey", { KeyId: keyId }, schema)).pipe(
     Effect.map((row) => row && attributesOf(c, row)),
   );
-/**
- * A key has no name of its own. This tag tells which resource it belongs to, so a
- * create whose answer got lost does not leave a key behind that nobody knows.
- */
-const OWNER = "alchemy:instance";
 const listed = z.object({
   TotalCount: z.number(),
   Keys: z.object({ Key: z.array(z.object({ KeyId: z.string() })).default([]) }),

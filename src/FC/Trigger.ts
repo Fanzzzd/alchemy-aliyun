@@ -45,6 +45,10 @@ type Attributes = Omit<z.infer<typeof schema>, "httpTrigger"> & {
   urlInternet?: string;
   urlIntranet?: string;
 };
+/**
+ * An HTTP address or a schedule that invokes a function. For the events of a bucket, use
+ * `OSS.BucketEventSource`.
+ */
 export type Trigger = Resource<"Aliyun.FC.Trigger", TriggerProps, Attributes>;
 export const Trigger = Resource<Trigger>("Aliyun.FC.Trigger");
 const path = (fn: string) => "/functions/" + fn + "/triggers";

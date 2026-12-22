@@ -9,7 +9,7 @@ import type { Stack } from "alchemy/Stack";
 import type { Stage } from "alchemy/Stage";
 import type { ResourceContext } from "alchemy/ResourceContext";
 import { AliyunEnvironment } from "./Environment.js";
-import { AliyunNotFoundError } from "./Errors.js";
+import { AliyunNotFoundError, AliyunValidationError, invalid } from "./Errors.js";
 import { DEFAULT_ALIYUN_REGION, Region } from "./Region.js";
 
 type Context = Stack | Stage | ResourceContext;
@@ -30,15 +30,47 @@ export const optional = <A, E, R>(e: Effect.Effect<A, E | AliyunNotFoundError, R
       () => Effect.succeed(undefined),
     ),
   );
+/**
+ * What a resource takes over. One that does not fit counts as none here, because a `read` that
+ * fails on it would do so again on every later deployment, and on a destroy. The reconciliation
+ * runs the same check without this, and says what the problem is.
+ */
+export const ifItFits = <A, E, R>(adoption: Effect.Effect<A, E | AliyunValidationError, R>) =>
+  adoption.pipe(
+    Effect.catchIf(
+      (err) => err instanceof AliyunValidationError,
+      () => Effect.succeed(undefined),
+    ),
+  );
+/**
+ * A resource that state knows. An update that does not find it says so at once, because
+ * waiting for it is of no use and a new one would have another ID.
+ */
+export const stillThere = <A, E>(what: string, read: Effect.Effect<A | undefined, E>) =>
+  optional(read).pipe(
+    Effect.flatMap((value) =>
+      value === undefined
+        ? Effect.fail(invalid(`The ${what} does not exist any more`))
+        : Effect.succeed(value),
+    ),
+  );
 // Alchemy exposes these identifiers through every in-place update. A direct
 // reference without an exposed value means the upstream resource is being
 // created or replaced. Computed outputs carry no such guarantee.
 const parents: Record<string, readonly [type: string, attribute: string]> = {
   vpcId: ["Aliyun.VPC.Vpc", "vpcId"],
   vSwitchId: ["Aliyun.VPC.VSwitch", "vSwitchId"],
+  sourceVSwitchId: ["Aliyun.VPC.VSwitch", "vSwitchId"],
+  snatTableId: ["Aliyun.VPC.NatGateway", "snatTableId"],
+  routeTableId: ["Aliyun.VPC.RouteTable", "routeTableId"],
+  nextHopId: ["Aliyun.VPC.NatGateway", "natGatewayId"],
+  allocationIds: ["Aliyun.VPC.Eip", "allocationId"],
+  vSwitchIds: ["Aliyun.VPC.VSwitch", "vSwitchId"],
   functionName: ["Aliyun.FC.Function", "functionName"],
   domainName: ["Aliyun.DNS.Record", "name"],
+  zone: ["Aliyun.DNS.Domain", "domainName"],
   bucket: ["Aliyun.OSS.Bucket", "bucketName"],
+  bucketName: ["Aliyun.OSS.Bucket", "bucketName"],
   roleName: ["Aliyun.RAM.Role", "roleName"],
   userName: ["Aliyun.RAM.User", "userName"],
   groupName: ["Aliyun.RAM.Group", "groupName"],
@@ -57,6 +89,15 @@ function newParent(key: PropertyKey, value: unknown) {
   const [type, attribute] = parents[key];
   return value.expr.src.Type === type && value.identifier === attribute;
 }
+/**
+ * Whether a list of things that can only be in one place keeps one of them. The replacement
+ * of what they are in then has to wait until the old one lets go of them. `key` is the prop.
+ */
+export const sharing = (key: string, olds: readonly unknown[], news: unknown) =>
+  olds.length > 0 &&
+  (Array.isArray(news)
+    ? news.some((item) => (isResolved(item) ? olds.includes(item) : !newParent(key, item)))
+    : !isResolved(news));
 const absent = (value: unknown) =>
   value === undefined || (typeof value === "string" && !value.trim());
 const ambientRegion = (client: typeof AliyunEnvironment.Service) =>
@@ -115,7 +156,7 @@ export function withBindings(
  * name therefore has to wait until the old resource is gone. Otherwise the new one would
  * take over the old one, which is deleted afterwards. `names` are the props that make up
  * the name. What counts is where the old resource is and what it is called, and not
- * whether the props say so.
+ * whether the props say so. Without any `names` only the region decides.
  */
 export const makingRoom = Effect.fn(function* <P extends object>(
   diff: Diff | void,
