@@ -317,6 +317,86 @@ describe("Secret", () => {
       });
     }),
   );
+  const here = { region: "cn-hongkong" } as const;
+  it.each<[string, Partial<Aliyun.KMS.SecretProps>, Partial<Aliyun.KMS.SecretProps>]>([
+    ["starts to name the region it is in", {}, here],
+    ["stops naming the region it is in", here, {}],
+  ])("makes room for a replacement that %s, or refuses it", (_, before, after) =>
+    inCloud(async (w) => {
+      const { addKey, secrets } = w.cloud.services;
+      for (const id of ["key-blue", "key-green"]) addKey(id);
+      const blue = { ...before, encryptionKeyId: "key-blue" };
+      const green = { ...after, encryptionKeyId: "key-green" };
+      await w.deploy(password("one", blue));
+      expect(await failure(w, password("one", green))).toContain("would keep its name for days");
+      expect(secretOf(w)).toMatchObject({ EncryptionKeyId: "key-blue" });
+      expect(w.count("DeleteSecret")).toBe(0);
+
+      const force = { forceDeleteWithoutRecovery: true };
+      await w.deploy(password("one", { ...blue, ...force }));
+      const next = password("one", { ...green, ...force });
+      expect((await w.deploy(next)).summary).toMatchObject({ replace: 1 });
+      expect([...secrets.values()]).toMatchObject([{ EncryptionKeyId: "key-green" }]);
+      const writes = w.cloud.actions.filter((action) => /^(?:Create|Delete)Secret$/.test(action));
+      expect(writes).toEqual(["CreateSecret", "DeleteSecret", "CreateSecret"]);
+    })(),
+  );
+  it(
+    "makes room under a generated name that it is given, and under one not known yet",
+    inCloud(async (w) => {
+      const { addKey, secrets } = w.cloud.services;
+      for (const id of ["key-blue", "key-green"]) addKey(id);
+      let force = {};
+      const named = (secretName: string | undefined, encryptionKeyId: string) =>
+        password("one", { ...force, secretName, encryptionKeyId });
+      await w.deploy(named(undefined, "key-blue"));
+      const [generated] = secrets.keys();
+      const problem = `KMS secret ${generated} would keep its name for days`;
+      expect(await failure(w, named(generated, "key-green"))).toContain(problem);
+      // Without a name in its props the replacement gets another one, next to the old secret.
+      expect((await w.deploy(named(undefined, "key-green"))).summary).toMatchObject({ replace: 1 });
+      expect(secrets.size).toBe(2);
+
+      // The queue is replaced, so nobody knows its name before the deployment.
+      let queueName = "one";
+      let encryptionKeyId = "key-blue";
+      const stack = Effect.suspend(() =>
+        Effect.gen(function* () {
+          const queue = yield* Aliyun.MNS.Queue("Jobs", { queueName });
+          return yield* KMS.Secret("Token", {
+            ...force,
+            secretName: queue.queueName,
+            secretData: Redacted.make("token"),
+            encryptionKeyId,
+          });
+        }),
+      );
+      await w.deploy(stack);
+      [queueName, encryptionKeyId] = ["two", "key-green"];
+      expect(await failure(w, stack)).toContain("KMS secret one would keep its name for days");
+      expect(secretOf(w, "one").PlannedDeleteTime).toBeUndefined();
+      [queueName, encryptionKeyId] = ["one", "key-blue"];
+      force = { forceDeleteWithoutRecovery: true };
+      await w.deploy(stack);
+      [queueName, encryptionKeyId] = ["two", "key-green"];
+      expect((await w.deploy(stack)).summary).toMatchObject({ replace: 2 });
+      expect(secretOf(w, "one")).toBeUndefined();
+      expect(secretOf(w, "two")).toMatchObject({ EncryptionKeyId: "key-green" });
+    }),
+  );
+  it(
+    "is replaced when it gives up its own key",
+    inCloud(async (w) => {
+      w.cloud.services.addKey("key-blue");
+      const force = { forceDeleteWithoutRecovery: true };
+      const own = { encryptionKeyId: "key-blue" };
+      await w.deploy(password("one", own));
+      expect(await failure(w, password("one"))).toContain("would keep its name for days");
+      await w.deploy(password("one", { ...own, ...force }));
+      expect((await w.deploy(password("one", force))).summary).toMatchObject({ replace: 1 });
+      expect(secretOf(w)).not.toHaveProperty("EncryptionKeyId");
+    }),
+  );
   it(
     "resumes a create whose answer got lost, with a generated name",
     inCloud(async (w) => {

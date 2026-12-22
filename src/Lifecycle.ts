@@ -74,6 +74,27 @@ const regionOf = (value: unknown): unknown =>
   typeof value === "object" && value !== null ? Reflect.get(value, "region") : undefined;
 const named = (value: unknown) =>
   typeof value === "string" ? value.trim() || undefined : undefined;
+interface Change<P extends object> {
+  client: typeof AliyunEnvironment.Service;
+  output?: object;
+  olds: P;
+  news: Input<P>;
+}
+/**
+ * Whether a resource stays in its region, or `undefined` until that is known. State
+ * records the region used at creation. The active profile can change without any change
+ * to props, even when both region fields are omitted.
+ */
+const sameRegion = Effect.fn(function* ({ client, output, olds, news }: Change<object>) {
+  const raw = regionOf(news);
+  const nextRegion = typeof raw === "string" ? named(raw) : raw;
+  if (!isResolved(nextRegion)) return undefined;
+  if (output !== undefined && !("region" in output)) return true;
+  const oldRegion = named(regionOf(output)) ?? named(regionOf(olds));
+  const ambient =
+    oldRegion === undefined || nextRegion === undefined ? yield* ambientRegion(client) : undefined;
+  return (oldRegion ?? ambient) === (nextRegion ?? ambient);
+});
 
 /**
  * Bindings are not part of the props a provider compares, so a "noop" has to be
@@ -90,22 +111,29 @@ export function withBindings(
     : diff;
 }
 /**
- * Alibaba Cloud refuses a second resource of the same name. A replacement that keeps
- * the name from the props therefore has to wait until the old resource is gone.
- * `names` are the props that make up the name.
+ * Alibaba Cloud refuses a second resource of the same name. A replacement that keeps the
+ * name therefore has to wait until the old resource is gone. Otherwise the new one would
+ * take over the old one, which is deleted afterwards. `names` are the props that make up
+ * the name. What counts is where the old resource is and what it is called, and not
+ * whether the props say so.
  */
-export function makingRoom<P extends object>(
+export const makingRoom = Effect.fn(function* <P extends object>(
   diff: Diff | void,
-  { olds, news }: { olds: P; news: Input<P> },
+  change: Change<P>,
   names: (keyof P)[],
-): Diff | void {
-  const kept = [...names, "region" as keyof P].every((name) => {
+): Effect.fn.Return<Diff | void> {
+  if (diff?.action !== "replace") return diff;
+  const { output, olds, news } = change;
+  for (const name of names) {
     const next: unknown = Reflect.get(news, name);
-    return isResolved(next) && deepEqual(olds[name], next);
-  });
-  const given = names.every((name) => !absent(olds[name]));
-  return diff?.action === "replace" && kept && given ? { ...diff, deleteFirst: true } : diff;
-}
+    // A name that is not known yet can turn out to be the old one.
+    if (!isResolved(next)) continue;
+    // Without a name in its props the new resource gets a name of its own.
+    const old: unknown = (output && Reflect.get(output, name)) ?? olds[name];
+    if (absent(next) || !deepEqual(old, next)) return diff;
+  }
+  return (yield* sameRegion(change)) === false ? diff : { ...diff, deleteFirst: true };
+});
 export function replacement<P extends object>(
   {
     client,
@@ -114,30 +142,15 @@ export function replacement<P extends object>(
     news,
     normalizeIdentity,
     identityDefaults,
-  }: {
+  }: Change<P> & {
     identityDefaults?: Partial<P>;
     normalizeIdentity?: (value: string) => string;
-    client: typeof AliyunEnvironment.Service;
-    output?: object;
-    olds: P;
-    news: Input<P>;
   },
   keys: (keyof P)[],
 ): Effect.Effect<Diff | void> {
   return Effect.gen(function* () {
-    // State records the region used at creation. The active profile can change
-    // without any change to props, even when both region fields are omitted.
-    const oldRegion = named(regionOf(output)) ?? named(regionOf(olds));
-    const raw = regionOf(news);
-    const nextRegion = typeof raw === "string" ? named(raw) : raw;
-    if (isResolved(nextRegion) && (output === undefined || "region" in output)) {
-      const ambient =
-        oldRegion === undefined || nextRegion === undefined
-          ? yield* ambientRegion(client)
-          : undefined;
-      if ((oldRegion ?? ambient) !== (nextRegion ?? ambient))
-        return { action: "replace" } satisfies Diff;
-    }
+    if ((yield* sameRegion({ client, output, olds, news })) === false)
+      return { action: "replace" } satisfies Diff;
     // A fixed default takes precedence over the live value. Only an inferred
     // identity (such as a physical name) follows the deployed resource.
     const identity = (key: keyof P, value: unknown): unknown => {

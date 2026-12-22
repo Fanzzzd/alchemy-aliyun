@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Effect, Redacted } from "effect";
 import * as Aliyun from "../src/index.ts";
 import { failure, inCloud, lost, nodeFunction, type World } from "./world.ts";
@@ -93,6 +93,44 @@ describe("Certificate", () => {
       const other = CAS.Certificate("Other", { certName: "other", ...pair("two") });
       expect(await w.adopt(other)).toMatchObject({ outputs: { certificateId: 7 } });
       expect(names(w)).toEqual(["site-1", "a", "b", "c", "other"]);
+    }),
+  );
+  it(
+    "keeps its hands off a certificate that took the name in the meantime",
+    inCloud(async (w) => {
+      const { certificates } = w.cloud.services;
+      upload(w, "site", "one");
+      const theirs = { ...certificates.get(1) };
+      const stack = CAS.Certificate("Site", { certName: "site", ...pair("two") });
+      expect(await failure(w, stack)).toContain("not owned");
+      // It was not there yet when the deployment looked whether the name is free.
+      const unseen = () => vi.spyOn(certificates, "values").mockReturnValueOnce([].values());
+      unseen();
+      expect(await failure(w, stack)).toContain(
+        "CAS certificate site exists with other contents. Use another name, or deploy with --adopt to replace it",
+      );
+      expect(w.count("ListUserCertificateOrder")).toBe(3);
+      expect(w.count("DeleteUserCertificate") + w.count("UploadUserCertificate")).toBe(0);
+      expect([...certificates.entries()]).toEqual([[1, theirs]]);
+      // The key counts too, although CAS shows the same certificate for it.
+      const rekeyed = CAS.Certificate("Rekeyed", {
+        ...pair("one"),
+        certName: "site",
+        privateKey: key("two"),
+      });
+      unseen();
+      expect(await failure(w, rekeyed)).toContain("exists with other contents");
+      expect([...certificates.entries()]).toEqual([[1, theirs]]);
+
+      // Told to, it replaces this one certificate, and nothing else.
+      upload(w, "other", "one");
+      expect(await w.adopt(stack)).toMatchObject({ outputs: { certificate: pem("two") } });
+      expect(names(w)).toEqual(["other", "site"]);
+      // From then on it is its own, and new contents need no permission.
+      const next = CAS.Certificate("Site", { certName: "site", ...pair("three") });
+      expect((await w.deploy(next)).summary).toMatchObject({ replace: 1 });
+      expect(names(w)).toEqual(["other", "site"]);
+      expect(w.count("DeleteUserCertificate")).toBe(2);
     }),
   );
   it(

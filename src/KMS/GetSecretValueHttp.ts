@@ -2,8 +2,10 @@ import { Effect, Layer, Redacted } from "effect";
 import * as AliyunBindings from "../AliyunBindings.js";
 import type { AliyunError } from "../Errors.js";
 import {
+  hasOwnKey,
   locateSecret,
   secretArn,
+  secretKeyArn,
   secretLabel,
   secretValueSchema,
   type SecretTarget,
@@ -23,6 +25,15 @@ export const GetSecretValueHttp = Layer.effect(
         yield* bind`${TAG}(${label})`({
           policyStatements: [
             { Effect: "Allow", Action: ["kms:GetSecretValue"], Resource: [secretArn(secret)] },
+            ...(hasOwnKey(secret)
+              ? [
+                  {
+                    Effect: "Allow" as const,
+                    Action: ["kms:Decrypt"],
+                    Resource: [secretKeyArn(secret)],
+                  },
+                ]
+              : []),
           ],
         });
       return ({ versionStage, versionId }: GetSecretValueRequest = {}): Effect.Effect<

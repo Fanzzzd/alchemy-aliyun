@@ -15,8 +15,9 @@ export interface DecryptResult {
   keyVersionId: string;
 }
 /**
- * Decrypt what a key encrypted. It grants `kms:Decrypt` on that key alone, so data
- * of another key fails with 403.
+ * Decrypt what a key encrypted. It grants `kms:Decrypt` on that key alone. Data of
+ * another key fails, also when the role may use that key for another reason. A key that
+ * is given by its alias needs its `arn`.
  *
  * ```ts
  * const decrypt = yield* Aliyun.KMS.Decrypt(key);

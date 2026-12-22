@@ -21,6 +21,18 @@ export const mapInput = <A, B>(value: Input<A>, change: (value: A) => B): Input<
     ? (Output.map(value as Output.Output<A>, change) as Input<B>)
     : change(value as A);
 
+/** The same for two values. */
+export const mapInputs = <A, B, C>(
+  first: Input<A>,
+  second: Input<B>,
+  change: (first: A, second: B) => C,
+): Input<C> =>
+  Output.isOutput(first) || Output.isOutput(second)
+    ? (Output.map(Output.all(Output.asOutput(first as A), Output.asOutput(second as B)), ([a, b]) =>
+        change(a as A, b as B),
+      ) as Input<C>)
+    : change(first as A, second as B);
+
 /**
  * Read a value at request time that is a resource attribute at deploy time.
  * A host with a runtime context carries the attribute in its environment. A

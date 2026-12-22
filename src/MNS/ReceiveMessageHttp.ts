@@ -85,6 +85,8 @@ export const ReceiveMessageHttp = Layer.effect(
             {
               query: { numOfMessages: batch ? maxMessages : undefined, waitseconds: waitSeconds },
               internal,
+              // A message that was handed out is hidden. Asking again would hide more of them.
+              repeatable: false,
             },
           );
         }).pipe(

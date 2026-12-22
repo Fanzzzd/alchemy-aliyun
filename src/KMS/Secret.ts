@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { unownedUnlessPrevious } from "alchemy/AdoptPolicy";
+import type { Diff } from "alchemy/Diff";
 import { Resource } from "alchemy/Resource";
 import { Effect, Redacted } from "effect";
 import { z } from "zod";
@@ -71,22 +72,24 @@ const attributesOf = (c: Client, row: z.infer<typeof described>): SecretAttribut
 export const secretProvider = provider(Secret, (client) => ({
   stables: ["secretName", "arn", "region", "encryptionKeyId", "dkmsInstanceId"],
   diff: ({ olds, news, output }) =>
-    replacement<SecretProps>({ client, olds, news, output }, [
-      "secretName",
-      "encryptionKeyId",
-      "dkmsInstanceId",
-    ]).pipe(
-      Effect.map((diff) => makingRoom(diff, { olds, news }, ["secretName"])),
-      Effect.tap((diff) =>
-        diff?.action === "replace" && diff.deleteFirst && olds.forceDeleteWithoutRecovery !== true
-          ? Effect.fail(
-              invalid(
-                `KMS secret ${olds.secretName} would keep its name for days after its deletion, so another key or instance needs another name. To reuse the name, deploy forceDeleteWithoutRecovery: true first`,
-              ),
-            )
-          : Effect.void,
-      ),
-    ),
+    Effect.gen(function* () {
+      const change = { client, olds, news, output };
+      const changed = yield* replacement<SecretProps>(change, [
+        "secretName",
+        "encryptionKeyId",
+        "dkmsInstanceId",
+      ]);
+      // Without its key in the props KMS manages one, and bindings ask for no key.
+      const next: unknown = Reflect.get(news, "encryptionKeyId");
+      const dropped = Boolean(output?.encryptionKeyId && olds.encryptionKeyId) && !next;
+      const replaced = dropped ? ({ action: "replace" } satisfies Diff) : changed;
+      const diff = yield* makingRoom(replaced, change, ["secretName"]);
+      if (diff?.action !== "replace" || !diff.deleteFirst) return diff;
+      if (olds.forceDeleteWithoutRecovery === true) return diff;
+      return yield* invalid(
+        `KMS secret ${output?.secretName ?? olds.secretName} would keep its name for days after its deletion, so another key or instance needs another name. To reuse the name, deploy forceDeleteWithoutRecovery: true first`,
+      );
+    }),
   read: ({ output, olds, previous }) =>
     Effect.gen(function* () {
       const name = output?.secretName ?? olds?.secretName;

@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { Effect } from "effect";
+import { Effect, Fiber } from "effect";
+import { HttpClient } from "effect/http";
+import { TestClock } from "effect/testing";
 import { createHash } from "node:crypto";
 import * as Aliyun from "../src/index.ts";
-import { inCloud, nodeFunction, type Bindings, type World } from "./world.ts";
+import { inCloud, lost, nodeFunction, type Bindings, type World } from "./world.ts";
 
 const { FC, MNS } = Aliyun;
 type Attempt = Effect.Effect<unknown, unknown, Bindings>;
+type Fault = NonNullable<ReturnType<World["cloud"]["faults"]["get"]>>[number];
 const jobs = { queueName: "jobs" };
 const news = { topicName: "news" };
 const md5 = (text: string) => createHash("md5").update(text).digest("hex").toUpperCase();
@@ -307,6 +310,79 @@ describe("ReceiveMessage", () => {
       },
     ),
   );
+  describe.each([
+    ["ReceiveMessage", 1],
+    ["BatchReceiveMessage", 2],
+  ])("%s", (operation, maxMessages) => {
+    const receiveOnce = Effect.gen(function* () {
+      return yield* (yield* MNS.ReceiveMessage(jobs))({ maxMessages });
+    });
+    const sendAll = Effect.gen(function* () {
+      const send = yield* MNS.BatchSendMessage(jobs);
+      yield* send(["one", "two", "three", "four"].map((body) => ({ body })));
+    });
+    const hidden = (w: World) =>
+      w.cloud.services.queues
+        .get("jobs")
+        .messages.filter((row: { NextVisibleTime: number }) => row.NextVisibleTime > Date.now())
+        .length;
+    it.each<[string, Fault, object, number]>([
+      ["was lost", lost, { code: "InternalError", status: 500 }, maxMessages],
+      ["cannot be read", "garbled", { code: "MalformedResponse" }, maxMessages],
+      ["never came", "disconnect", { code: "TransportError", status: 0 }, 0],
+      ["came from a gateway", { status: 503, code: "ServiceUnavailable" }, { status: 503 }, 0],
+      ["came too late", { status: 408, code: "RequestTimeout" }, { status: 408 }, 0],
+    ])("is not repeated when its answer %s", (_, fault, problem, taken) =>
+      asAccount(
+        Effect.andThen(sendAll, Effect.all([Effect.flip(receiveOnce), receiveOnce])),
+        ([error, next], w) => {
+          expect(error).toMatchObject({ ...problem, uncertain: true });
+          // One request each, so no more messages are hidden than one answer can hold.
+          expect(w.count(operation)).toBe(2);
+          expect(next).toHaveLength(maxMessages);
+          expect(hidden(w)).toBe(taken + maxMessages);
+        },
+        (w) => void w.cloud.faults.set(operation, [fault]),
+      )(),
+    );
+    it(
+      "is not repeated when nothing comes in time",
+      asAccount(
+        Effect.gen(function* () {
+          const requests: string[] = [];
+          const silent = HttpClient.make(({ url }) => {
+            requests.push(new URL(url).pathname);
+            return Effect.never;
+          });
+          const fiber = yield* Effect.forkChild(
+            Effect.flip(receiveOnce).pipe(Effect.provideService(HttpClient.HttpClient, silent)),
+          );
+          yield* TestClock.adjust("10 minutes");
+          return { error: yield* Fiber.join(fiber), requests };
+        }).pipe(Effect.provide(TestClock.layer())),
+        ({ error, requests }) => {
+          expect(error).toBeInstanceOf(Aliyun.AliyunTimeoutError);
+          expect(error).toMatchObject({ uncertain: true });
+          expect(requests).toEqual(["/queues/jobs/messages"]);
+        },
+      ),
+    );
+    it(
+      "is repeated when it came too fast, since it took no message",
+      asAccount(
+        Effect.andThen(sendAll, receiveOnce),
+        (received, w) => {
+          expect(received).toHaveLength(maxMessages);
+          expect(w.count(operation)).toBe(3);
+          expect(hidden(w)).toBe(maxMessages);
+        },
+        (w) => {
+          const refusal = { status: 403, code: "QpsLimitExceeded" };
+          w.cloud.faults.set(operation, [refusal, refusal]);
+        },
+      ),
+    );
+  });
   it(
     "does not take a missing queue for an empty one, or numbers MNS does not have",
     asAccount(

@@ -324,6 +324,15 @@ const CHECKED_ON = {
   UpdateRepository: REPOSITORY,
   GetAuthorizationToken: "instance/{InstanceId}",
 };
+/**
+ * What KMS also checks on the key that encrypts a secret, if the secret was created with
+ * one. It is in the description of each operation, and not in its list of permissions.
+ */
+const CHECKED_ON_SECRET_KEY = {
+  CreateSecret: "kms:GenerateDataKey",
+  GetSecretValue: "kms:Decrypt",
+  PutSecretValue: "kms:GenerateDataKey",
+};
 /** What RAM calls the services whose permissions have another name. */
 const RAM_NAMES = { cas: "yundun-cert" };
 /**
@@ -334,10 +343,21 @@ const RAM_NAMES = { cas: "yundun-cert" };
  * @returns {Need[]}
  */
 export function rpcNeeds(service, action, form) {
-  return (CHECKED_ON[action] ?? "*").split(" ").map((resource) => ({
-    action: `${RAM_NAMES[service] ?? service}:${action}`,
-    resource: resource.replaceAll(/\{(\w+)\}/g, (_, name) => form[name] ?? "?"),
-  }));
+  const onKey = form.EncryptionKeyId && secretKeyPermissionOf(service, action);
+  return [
+    ...(CHECKED_ON[action] ?? "*").split(" ").map((resource) => ({
+      action: `${RAM_NAMES[service] ?? service}:${action}`,
+      resource: resource.replaceAll(/\{(\w+)\}/g, (_, name) => form[name] ?? "?"),
+    })),
+    ...(onKey ? [{ action: onKey, resource: "key/" + form.EncryptionKeyId }] : []),
+  ];
+}
+/**
+ * The permission an operation on a secret needs on the key of that secret.
+ * @param {string} service @param {string} operation @returns {string | undefined}
+ */
+export function secretKeyPermissionOf(service, operation) {
+  if (service === "kms") return CHECKED_ON_SECRET_KEY[operation];
 }
 
 /**

@@ -18,15 +18,13 @@ export interface SecretValue {
   versionStages: string[];
 }
 /**
- * Read a secret. It grants `kms:GetSecretValue` on that secret alone.
+ * Read a secret. It grants `kms:GetSecretValue` on that secret alone. For a secret with an
+ * `encryptionKeyId` it also grants `kms:Decrypt` on that one key, which KMS asks for.
  *
  * ```ts
  * const password = yield* Aliyun.KMS.GetSecretValue(secret);
  * const { secretData } = yield* password();
  * ```
- *
- * A secret with an `encryptionKeyId` also needs `kms:Decrypt` on that key. Bind
- * {@link Decrypt} to the key as well.
  */
 export interface GetSecretValue extends Binding.Service<
   GetSecretValue,

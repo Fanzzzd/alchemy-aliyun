@@ -103,7 +103,9 @@ export const certificateProvider = provider(Certificate, (client) => ({
       "certName",
       "certificate",
       "privateKey",
-    ]).pipe(Effect.map((diff) => makingRoom(diff, { olds, news }, ["certName"]))),
+    ]).pipe(
+      Effect.flatMap((diff) => makingRoom(diff, { client, olds, news, output }, ["certName"])),
+    ),
   read: ({ output, olds, previous }) =>
     Effect.gen(function* () {
       const c = yield* client();
@@ -125,7 +127,12 @@ export const certificateProvider = provider(Certificate, (client) => ({
       // A create that failed halfway leaves a certificate that state does not know yet.
       const live = output ? yield* get(c, output.certificateId) : yield* find(c, certName);
       if (live && same(live)) return live;
-      // An adopted certificate can have other contents, and CAS does not change them.
+      // CAS does not change contents, so this certificate has to go. State or `--adopt`
+      // says that it belongs to the stack. A name alone does not.
+      if (live && !output)
+        return yield* invalid(
+          `CAS certificate ${certName} exists with other contents. Use another name, or deploy with --adopt to replace it`,
+        );
       if (live) yield* remove(c, live.certificateId);
       const { CertId } = yield* c.rpc(
         "cas",

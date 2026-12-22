@@ -1,4 +1,6 @@
 import { unownedUnlessPrevious } from "alchemy/AdoptPolicy";
+import { isResolved } from "alchemy/Diff";
+import type { Input } from "alchemy/Input";
 import { Resource } from "alchemy/Resource";
 import { Effect } from "effect";
 import { z } from "zod";
@@ -80,6 +82,17 @@ const get = Effect.fn(function* (c: Client, topicName: string, subscriptionName:
     notifyContentFormat: NotifyContentFormat,
   };
 });
+/** Find what an existing subscription has otherwise, although MNS cannot change it. */
+const mismatch = (live: SubscriptionAttributes, news: Input<SubscriptionProps>) => {
+  for (const key of ["endpoint", "filterTag", "notifyContentFormat"] as const) {
+    const given: unknown = Reflect.get(news, key);
+    const wanted = key === "notifyContentFormat" ? (given ?? "XML") : given;
+    if (isResolved(wanted) && wanted !== live[key])
+      return invalid(
+        `MNS subscription ${live.subscriptionName} of topic ${live.topicName} exists with another ${key}, which cannot change. Use another subscriptionName, or delete it first`,
+      );
+  }
+};
 export const subscriptionProvider = provider(Subscription, (client) => ({
   stables: [
     "topicName",
@@ -95,7 +108,14 @@ export const subscriptionProvider = provider(Subscription, (client) => ({
       { client, olds, news, output, identityDefaults: { notifyContentFormat: "XML" } },
       ["topicName", "subscriptionName", "endpoint", "filterTag", "notifyContentFormat"],
     ).pipe(
-      Effect.map((diff) => makingRoom(diff, { olds, news }, ["topicName", "subscriptionName"])),
+      Effect.flatMap((diff) =>
+        makingRoom(diff, { client, olds, news, output }, ["topicName", "subscriptionName"]),
+      ),
+      Effect.flatMap((diff) => {
+        // The props of an adopted subscription are new, so nothing says that they changed.
+        const other = output && diff?.action !== "replace" ? mismatch(output, news) : undefined;
+        return other ? Effect.fail(other) : Effect.succeed(diff);
+      }),
     ),
   read: ({ output, olds, previous }) =>
     Effect.gen(function* () {
@@ -114,8 +134,11 @@ export const subscriptionProvider = provider(Subscription, (client) => ({
       if (news.filterTag !== undefined && !/^.{1,16}$/s.test(news.filterTag))
         return yield* invalid("A filter tag has 1 to 16 characters");
       const path = pathOf(topicName, subscriptionName);
-      // A create that failed halfway leaves a subscription that state does not know yet.
-      const live = output ?? (yield* get(c, topicName, subscriptionName));
+      // A create that failed halfway leaves a subscription that state does not know yet, and
+      // somebody can have made another one of this name.
+      const live = yield* get(c, topicName, subscriptionName);
+      const other = live && mismatch(live, news);
+      if (other) return yield* other;
       yield* live
         ? c.mns("SetSubscriptionAttributes", "PUT", path, z.unknown(), {
             query: { metaoverride: true },
@@ -136,7 +159,8 @@ export const subscriptionProvider = provider(Subscription, (client) => ({
         c,
         "MNS subscription " + subscriptionName,
         get(c, topicName, subscriptionName),
-        (subscription) => subscription.notifyStrategy === notifyStrategy,
+        (subscription) =>
+          subscription.notifyStrategy === notifyStrategy && !mismatch(subscription, news),
       );
     }),
   delete: ({ output }) =>

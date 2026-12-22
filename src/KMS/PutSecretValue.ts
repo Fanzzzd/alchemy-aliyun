@@ -17,7 +17,9 @@ export interface PutSecretValueResult {
 }
 /**
  * Write a new version of a secret, for example to rotate a password. It grants
- * `kms:PutSecretValue` on that secret alone, and no right to read it.
+ * `kms:PutSecretValue` on that secret alone, and no right to read it. For a secret with
+ * an `encryptionKeyId` it also grants `kms:GenerateDataKey` on that one key, which KMS
+ * asks for.
  *
  * ```ts
  * const rotate = yield* Aliyun.KMS.PutSecretValue(secret);
@@ -25,8 +27,7 @@ export interface PutSecretValueResult {
  * ```
  *
  * The next deployment of the `Aliyun.KMS.Secret` writes the value of its props
- * back if it changes the secret. A secret with an `encryptionKeyId` also needs
- * `kms:GenerateDataKey` on that key. Bind {@link GenerateDataKey} to it as well.
+ * back if it changes the secret.
  */
 export interface PutSecretValue extends Binding.Service<
   PutSecretValue,

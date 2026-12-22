@@ -1,8 +1,9 @@
 import type { Input } from "alchemy/Input";
+import { isResource } from "alchemy/Resource";
 import { Effect, Redacted } from "effect";
 import { z } from "zod";
-import { kmsArn } from "../Arn.js";
-import { attribute, labelOf } from "../BindingSupport.js";
+import { acsArn, kmsArn, parseAcsArn } from "../Arn.js";
+import { attribute, labelOf, mapInputs } from "../BindingSupport.js";
 import { invalid, type AliyunError } from "../Errors.js";
 import type { Key } from "./Key.js";
 import type { Secret } from "./Secret.js";
@@ -25,7 +26,10 @@ export const pages = Effect.fn(function* <Page extends { TotalCount: number }, I
 
 /** A key outside the stack, or one a running function knows by ID. */
 export interface KeyRef {
-  /** Its ID. With an alias, also give the `arn` of the key, which is what RAM looks at. */
+  /**
+   * Its ID. With an alias, also give the `arn` of the key. RAM looks at that, and
+   * {@link Decrypt} needs it to know the key.
+   */
   keyId: string;
   /** @default the ambient region */
   region?: string;
@@ -44,6 +48,22 @@ export const locateKey = Effect.fn(function* (key: KeyTarget) {
   return Effect.all({ keyId, region });
 });
 
+/** The ID in the ID or the ACS resource name of a key. An alias has none. */
+const idOf = (key: string) => /^(?:acs:kms:[^:]*:[^:]*:key\/)?([^:/]+)$/.exec(key)?.[1];
+/** Whether two of these are the same key. */
+export const isSameKey = (a: string, b: string) => idOf(a) !== undefined && idOf(a) === idOf(b);
+/** Read at request time which key a target is, to compare it with the one in an answer. */
+export const identifyKey = Effect.fn(function* (key: KeyTarget) {
+  // The grant is on the ACS resource name, so that one counts.
+  const name = yield* attribute<string>(isResource(key) ? key.keyId : (key.arn ?? key.keyId));
+  return Effect.flatMap(name, (value) => {
+    const id = idOf(value);
+    return id === undefined
+      ? Effect.fail(invalid(`${value} does not tell which key it is. Also give the arn of the key`))
+      : Effect.succeed(id);
+  });
+});
+
 /** A secret outside the stack, or one a running function knows by name. */
 export interface SecretRef {
   secretName: string;
@@ -51,13 +71,33 @@ export interface SecretRef {
   region?: string;
   /** Its ACS resource name. Without it a grant covers this name in any region and account. */
   arn?: string;
+  /**
+   * The ID of the key that encrypts it, if that is one of yours. KMS then checks the
+   * permissions on that key too, so a binding also asks for them.
+   */
+  encryptionKeyId?: string;
 }
 /** What a binding for secret values works on. */
 export type SecretTarget = Secret | SecretRef;
 export const secretLabel = (secret: SecretTarget) =>
-  labelOf<SecretRef>(secret, (ref) => ref.arn ?? ref.secretName);
+  labelOf<SecretRef>(secret, (ref) =>
+    [ref.arn ?? ref.secretName, ...(hasOwnKey(ref) ? [ref.encryptionKeyId] : [])].join(" with "),
+  );
 export const secretArn = (secret: SecretTarget): Input<string> =>
   secret.arn ?? kmsArn("*", "*", "secret/" + String(secret.secretName));
+/**
+ * Whether a secret declares a key of its own. For any other secret KMS checks nothing but
+ * the permission on the secret.
+ */
+export const hasOwnKey = (secret: SecretTarget): boolean => {
+  if (isResource(secret)) return Boolean(secret.Props?.encryptionKeyId);
+  return typeof secret.encryptionKeyId === "string" && secret.encryptionKeyId !== "";
+};
+/** The key of such a secret, which is in the region and account of the secret. */
+export const secretKeyArn = (secret: SecretTarget): Input<string> =>
+  mapInputs(secretArn(secret), secret.encryptionKeyId, (arn, key) =>
+    acsArn({ ...parseAcsArn(arn), resource: "key/" + (idOf(String(key)) ?? key) }),
+  );
 /** Read a secret's name and region at request time. */
 export const locateSecret = Effect.fn(function* (secret: SecretTarget) {
   const secretName = yield* attribute<string>(secret.secretName);

@@ -354,16 +354,23 @@ export function makeClient(http: Http.HttpClient, c: Credentials, region: string
     /**
      * Call Message Service, whose requests and answers are XML. `resultRoot` names the root
      * of an answer that reports a failure of some messages next to the success of others.
+     * `repeatable: false` marks a GET that changes something: receiving a message hides it.
      */
     const mns = <T = unknown>(
       action: string,
       method: "GET" | "PUT" | "POST" | "DELETE",
       path: string,
       schema: z.ZodType<T>,
-      options: { query?: Params; body?: string; internal?: boolean; resultRoot?: string } = {},
+      options: {
+        query?: Params;
+        body?: string;
+        internal?: boolean;
+        resultRoot?: string;
+        repeatable?: boolean;
+      } = {},
     ) =>
       Effect.gen(function* () {
-        const { query, body, internal, resultRoot } = options;
+        const { query, body, internal, resultRoot, repeatable = method !== "POST" } = options;
         const request = {
           ...c,
           host: endpointHost.mns(yield* accountId, region, internal),
@@ -381,6 +388,7 @@ export function makeClient(http: Http.HttpClient, c: Credentials, region: string
           () => routed(request.host, signMnsRequest({ ...request, date: new Date() })),
           body,
           {
+            idempotent: repeatable,
             hasResult: (text) => resultRoot !== undefined && text.includes(`<${resultRoot}`),
           },
         );
@@ -403,7 +411,7 @@ export function makeClient(http: Http.HttpClient, c: Credentials, region: string
         repeatable?: boolean;
       } = {},
     ) => {
-      const { project, query, json, raw, repeatable } = options;
+      const { project, query, json, raw, repeatable = method !== "POST" } = options;
       const host = endpointHost.sls(region, project);
       const body = raw?.body ?? (json === undefined ? undefined : JSON.stringify(json));
       const headers =
@@ -427,7 +435,7 @@ export function makeClient(http: Http.HttpClient, c: Credentials, region: string
             }),
           ),
         body,
-        { idempotent: method !== "POST" || repeatable === true },
+        { idempotent: repeatable },
       ).pipe(
         Effect.flatMap(({ status, headers, bytes }) =>
           checked(() => new TextDecoder().decode(inflated(bytes))).pipe(

@@ -774,6 +774,10 @@ export function emulateServices({ region, account }) {
         known.KeyId = id;
       }
       if (action.endsWith("Alias")) known.KeyId ??= aliases.get(form.AliasName)?.KeyId;
+      known.EncryptionKeyId ??= secrets.get(form.SecretName)?.EncryptionKeyId;
+      // RAM checks the key itself, also when the request names it by an alias.
+      for (const name of ["KeyId", "EncryptionKeyId"])
+        known[name] = aliases.get(known[name])?.KeyId ?? known[name];
       if (action.endsWith("Repository") && form.RepoId) {
         const row = [...repositories.values()].find((r) => r.RepoId === form.RepoId);
         Object.assign(known, {

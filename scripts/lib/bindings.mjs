@@ -8,6 +8,10 @@ import { Effect } from "effect";
 export const TARGET = "audit-target";
 /** The project of a logstore, which its grants also have to name. */
 export const PROJECT = "audit-project";
+/** The key that encrypts a secret, in the form of a target that has one. */
+export const SECRET_KEY = "audit-secret-key";
+/** Where a target is that says so. */
+export const PLACE = { region: "audit-region", account: "1234567890" };
 /** Fields that name a target. */
 const NAMES_TARGET = /Name$|^(?:keyId|instanceId)$/;
 const named = (name) => typeof name === "string" && NAMES_TARGET.test(name);
@@ -22,10 +26,16 @@ const RESOURCE_MARKS = new Set(["Type", "LogicalId", "FQN"]);
 
 /** @typedef {Record<string, unknown>} Options */
 /**
+ * A way to describe a target besides its name. `when` says so in a message, and `fields` is
+ * what the target then holds: its resource name in {@link PLACE}, or a key in `encrypted`.
+ * @typedef {{ when: string, fields: Options, placed?: boolean, encrypted?: boolean }} Form
+ */
+/**
  * One way to call a binding, and what it then asks for. `count` is the number of
  * arguments. A call with only the targets has `omitted`, and one that has
- * `undefined` in the place of its options has no `options`.
- * @typedef {{ options?: Options, omitted?: true, count: number, statements: any[] }} Case
+ * `undefined` in the place of its options has no `options`. A call with nothing but the
+ * name of its targets has no `form`.
+ * @typedef {{ form?: Form, options?: Options, omitted?: true, count: number, statements: any[] }} Case
  */
 
 /** Every way to set `names`, or not to. @param {string[]} names @returns {Options[]} */
@@ -93,15 +103,19 @@ async function bindOnce(binding, layer, given) {
   );
   return { statements, args };
 }
+/** What a target can hold besides its name. An audit that does not know a field cannot try it. */
+const OF_TARGET = new Set(["region", "arn", "instanceArn", "encryptionKeyId"]);
 /**
  * What a binding asks for in every combination of its options, with `undefined`
  * in their place, and with the targets as its only arguments. An option is
- * whatever the binding reads from an argument that names no target.
+ * whatever the binding reads from an argument that names no target. All of that is
+ * done with nothing but the names of the targets, and again in each of `forms`.
  * @param {any} binding
  * @param {any} layer
+ * @param {Form[]} forms
  * @returns {Promise<Case[]>}
  */
-export async function evaluateBinding(binding, layer) {
+export async function evaluateBinding(binding, layer, forms = []) {
   // More arguments than any binding takes. Those it ignores are never read.
   const { args } = await bindOnce(
     binding,
@@ -112,10 +126,22 @@ export async function evaluateBinding(binding, layer) {
   const after = args.slice(targets + 1);
   if (!targets || !args.slice(0, targets).every(isTarget) || after.some((a) => a.read.size > 0))
     throw Error("it takes other arguments than its targets and then its options");
+  for (const { read } of args.slice(0, targets))
+    for (const name of read)
+      if (!named(name) && !OF_TARGET.has(name))
+        throw Error(`it reads ${name} from a target, which scripts/lib/bindings.mjs does not know`);
 
+  const cases = [];
+  for (const form of [undefined, ...forms])
+    for (const found of await evaluateForm(binding, layer, targets, form?.fields ?? {}))
+      cases.push(form ? { form, ...found } : found);
+  return cases;
+}
+/** The same for targets that all hold `fields`. */
+async function evaluateForm(binding, layer, targets, fields) {
   /** @param {...(Options | undefined)} rest What follows the targets. */
   const call = async (...rest) => {
-    const given = [...Array.from({ length: targets }, () => ({})), ...rest];
+    const given = [...Array.from({ length: targets }, () => ({ ...fields })), ...rest];
     const { statements, args: used } = await bindOnce(binding, layer, given);
     return { count: given.length, statements, read: used[targets]?.read ?? [] };
   };

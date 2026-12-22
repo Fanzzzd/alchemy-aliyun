@@ -3,7 +3,14 @@ import { Effect, Layer, Redacted } from "effect";
 import { z } from "zod";
 import * as AliyunBindings from "../AliyunBindings.js";
 import type { AliyunError } from "../Errors.js";
-import { locateSecret, secretArn, secretLabel, type SecretTarget } from "./api.js";
+import {
+  hasOwnKey,
+  locateSecret,
+  secretArn,
+  secretKeyArn,
+  secretLabel,
+  type SecretTarget,
+} from "./api.js";
 import {
   PutSecretValue,
   type PutSecretValueRequest,
@@ -24,6 +31,15 @@ export const PutSecretValueHttp = Layer.effect(
         yield* bind`${TAG}(${label})`({
           policyStatements: [
             { Effect: "Allow", Action: ["kms:PutSecretValue"], Resource: [secretArn(secret)] },
+            ...(hasOwnKey(secret)
+              ? [
+                  {
+                    Effect: "Allow" as const,
+                    Action: ["kms:GenerateDataKey"],
+                    Resource: [secretKeyArn(secret)],
+                  },
+                ]
+              : []),
           ],
         });
       return ({

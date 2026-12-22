@@ -369,6 +369,101 @@ const mutations: Record<
       ],
     ],
     [
+      "a key, a function and a registry in any region and account, although each says where it is",
+      [
+        {
+          path: "src/KMS/api.ts",
+          from: 'key.arn ?? kmsArn("*", "*", "key/" + String(key.keyId));',
+          to: 'kmsArn("*", "*", "key/" + String(key.keyId));',
+        },
+        { path: INVOKE, from: "fn.arn ?? fcArn(", to: "fcArn(" },
+        { path: "src/CR/api.ts", from: "target.instanceArn ?? crArn(", to: "crArn(" },
+      ],
+      [
+        ...["Encrypt", "Decrypt", "GenerateDataKey"].map(
+          (name) =>
+            `Aliyun.KMS.${name} asks for kms:${name} on "acs:kms:*:*:key/audit-target" for a target with its resource name`,
+        ),
+        'Aliyun.FC.InvokeFunction asks for fc:InvokeFunction on "acs:fc:*:*:functions/audit-target" for a target with its resource name',
+        'Aliyun.CR.GetAuthorizationToken asks for cr:GetAuthorizationToken on "acs:cr:*:*:instance/audit-target" for a target with its resource name',
+      ],
+    ],
+    [
+      "a topic in any region, and a logstore in any account",
+      [
+        {
+          path: "src/MNS/api.ts",
+          from: '"/topics/" + String(topic.topicName)),\n    (arn) => arn + "/messages",',
+          to: '"/topics/" + String(topic.topicName)),\n    (arn) => arn.replace(/^acs:mns:[^:]+/, "acs:mns:*") + "/messages",',
+        },
+        {
+          path: "src/SLS/api.ts",
+          from: "store.arn ??\n",
+          to: '(typeof store.arn === "string"\n    ? store.arn.replace(/:\\d+:project/, ":*:project")\n    : store.arn) ??\n',
+        },
+      ],
+      [
+        'Aliyun.MNS.PublishMessage asks for mns:PublishMessage on "acs:mns:*:1234567890:/topics/audit-target/messages" for a target with its resource name',
+        'Aliyun.SLS.PutLogs asks for log:PostLogStoreLogs on "acs:log:audit-region:*:project/audit-project/logstore/audit-target" for a target with its resource name',
+      ],
+    ],
+    [
+      "the key of a secret in any region or account",
+      [
+        {
+          path: "src/KMS/api.ts",
+          from: "acsArn({ ...parseAcsArn(arn), resource:",
+          to: 'acsArn({ ...parseAcsArn(arn), region: "*", accountId: "*", resource:',
+        },
+      ],
+      [
+        'Aliyun.KMS.GetSecretValue asks for kms:Decrypt on "acs:kms:*:*:key/audit-secret-key" for a secret with its resource name and a key of its own',
+        'Aliyun.KMS.PutSecretValue asks for kms:GenerateDataKey on "acs:kms:*:*:key/audit-secret-key" for a secret with its resource name and a key of its own',
+      ],
+    ],
+    [
+      "every key for a secret that has one of its own",
+      [
+        {
+          path: "src/KMS/api.ts",
+          from: 'resource: "key/" + (idOf(String(key)) ?? key) }),',
+          to: 'resource: "key/" + (key && "*") }),',
+        },
+      ],
+      [
+        'Aliyun.KMS.GetSecretValue asks for kms:Decrypt on "acs:kms:*:*:key/*" for a secret with a key of its own',
+        'Aliyun.KMS.PutSecretValue asks for kms:GenerateDataKey on "acs:kms:audit-region:1234567890:key/*" for a secret with its resource name and a key of its own',
+      ],
+    ],
+    [
+      "a permission on a key for a secret that has none of its own",
+      [
+        {
+          path: "src/KMS/api.ts",
+          from: 'return typeof secret.encryptionKeyId === "string" && secret.encryptionKeyId !== "";',
+          to: "return true;",
+        },
+      ],
+      [
+        "Aliyun.KMS.GetSecretValue asks for kms:Decrypt, which its requests do not need",
+        "Aliyun.KMS.PutSecretValue asks for kms:GenerateDataKey, which its requests do not need",
+      ],
+    ],
+    [
+      "a secret whose key is left out",
+      [
+        {
+          path: "src/KMS/api.ts",
+          from: 'return typeof secret.encryptionKeyId === "string" && secret.encryptionKeyId !== "";',
+          to: "return false;",
+        },
+      ],
+      [
+        "Aliyun.KMS.GetSecretValue does not ask for kms:Decrypt, which its requests need for a secret with a key of its own",
+        "Aliyun.KMS.PutSecretValue does not ask for kms:GenerateDataKey, which its requests need for a secret with a key of its own",
+      ],
+    ],
+    [
       "a binding that is not among the layers of its service",
       [{ path: "src/MNS/index.ts", from: 'export * from "./DeleteMessageHttp.js";\n', to: "" }],
       ["src/MNS/index.ts does not export DeleteMessageHttp"],

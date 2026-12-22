@@ -28,7 +28,9 @@ const byName = (a, b) => (nameOf(a) < nameOf(b) ? -1 : 1);
  *   search: string,
  *   headers: Record<string, string | string[] | undefined>,
  *   body: Uint8Array,
- * }} WireRequest `path` and `search` are still encoded, and `search` has no `?`.
+ *   at?: number,
+ * }} WireRequest `path` and `search` are still encoded, and `search` has no `?`. `at` is
+ *   when the request arrived, in milliseconds. Without it that is now.
  * @typedef {{ secret: string, token?: string }} Signer
  */
 
@@ -39,7 +41,7 @@ const byName = (a, b) => (nameOf(a) < nameOf(b) ? -1 : 1);
  * @param {(accessKeyId: string) => S | undefined} identify
  * @returns {{ signer: S } | { error: string }}
  */
-export function verifyAcs3({ method, host, path, search, headers, body }, identify) {
+export function verifyAcs3({ method, host, path, search, headers, body, at }, identify) {
   const authorization =
     /^ACS3-HMAC-SHA256 Credential=([^,]+),SignedHeaders=([^,]+),Signature=([0-9a-f]{64})$/.exec(
       String(headers.authorization),
@@ -49,7 +51,7 @@ export function verifyAcs3({ method, host, path, search, headers, body }, identi
   if (headers["x-acs-content-sha256"] !== hash(body)) return { error: "PayloadMismatch" };
   const signer = identify(accessKeyId);
   if (!signer) return { error: "InvalidAccessKeyId.NotFound" };
-  const age = Date.now() - Date.parse(String(headers["x-acs-date"]));
+  const age = (at ?? Date.now()) - Date.parse(String(headers["x-acs-date"]));
   if (!(Math.abs(age) <= 900_000)) return { error: "InvalidTimeStamp.Expired" };
   if (!headers["x-acs-signature-nonce"]) return { error: "MissingNonce" };
   if (headers["x-acs-security-token"] !== signer.token) return { error: "InvalidSecurityToken" };
@@ -81,7 +83,7 @@ export function verifyAcs3({ method, host, path, search, headers, body }, identi
  * @param {(accessKeyId: string) => S | undefined} identify
  * @returns {{ signer: S } | { error: string }}
  */
-export function verifyOss4({ method, path, search, headers, body }, region, identify) {
+export function verifyOss4({ method, path, search, headers, body, at }, region, identify) {
   const pairs = search.split("&").filter(Boolean);
   const parameters = new Map(
     pairs.map((pair) => {
@@ -109,12 +111,12 @@ export function verifyOss4({ method, path, search, headers, body }, region, iden
   if (token !== signer.token) return { error: "InvalidSecurityToken" };
 
   const date = String(presigned ? parameters.get("x-oss-date") : headers["x-oss-date"]);
-  const at = Date.parse(
+  const signedAt = Date.parse(
     date.replace(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/, "$1-$2-$3T$4:$5:$6Z"),
   );
   const expires = Number(parameters.get("x-oss-expires"));
   if (presigned && !(expires >= 1 && expires <= 604800)) return { error: "InvalidExpires" };
-  const age = Date.now() - at;
+  const age = (at ?? Date.now()) - signedAt;
   if (!date.startsWith(day) || !(presigned ? age <= expires * 1000 : Math.abs(age) <= 900_000))
     return { error: presigned ? "RequestExpired" : "RequestTimeTooSkewed" };
 
@@ -168,7 +170,7 @@ const prefixed = (headers, ...prefixes) =>
     .toSorted()
     .map((name) => `${name}:${String(headers[name]).trim()}`);
 /** What the two services with an HMAC-SHA1 signature check first. */
-function callerOf(scheme, headers, token, identify) {
+function callerOf(scheme, { headers, at }, token, identify) {
   const authorization = new RegExp(`^${scheme} ([^:]+):([\\w+/]{27}=)$`).exec(
     String(headers.authorization),
   );
@@ -178,7 +180,7 @@ function callerOf(scheme, headers, token, identify) {
   if (!signer) return { error: "InvalidAccessKeyId" };
   if (token !== signer.token) return { error: "InvalidSecurityToken" };
   const date = String(headers.date);
-  const age = Date.now() - Date.parse(date);
+  const age = (at ?? Date.now()) - Date.parse(date);
   if (new Date(date).toUTCString() !== date || !(Math.abs(age) <= 900_000))
     return { error: "RequestTimeTooSkewed" };
   return { signer, signature };
@@ -190,10 +192,10 @@ function callerOf(scheme, headers, token, identify) {
  * @param {(accessKeyId: string) => S | undefined} identify
  * @returns {{ signer: S } | { error: string }}
  */
-export function verifyMns({ method, path, search, headers, body }, identify) {
+export function verifyMns({ method, path, search, headers, body, at }, identify) {
   const { error, signer, signature } = callerOf(
     "MNS",
-    headers,
+    { headers, at },
     headers["security-token"],
     identify,
   );
@@ -221,10 +223,10 @@ export function verifyMns({ method, path, search, headers, body }, identify) {
  * @param {(accessKeyId: string) => S | undefined} identify
  * @returns {{ signer: S } | { error: string }}
  */
-export function verifySls({ method, path, search, headers, body }, identify) {
+export function verifySls({ method, path, search, headers, body, at }, identify) {
   const { error, signer, signature } = callerOf(
     "LOG",
-    headers,
+    { headers, at },
     headers["x-acs-security-token"],
     identify,
   );

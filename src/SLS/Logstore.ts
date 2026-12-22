@@ -1,10 +1,10 @@
-import { Unowned } from "alchemy/AdoptPolicy";
+import { unownedUnlessPrevious } from "alchemy/AdoptPolicy";
 import { Resource } from "alchemy/Resource";
 import { Effect } from "effect";
 import { z } from "zod";
 import { slsArn } from "../Arn.js";
 import { invalid } from "../Errors.js";
-import { optional, physical, provider, replacement } from "../Lifecycle.js";
+import { makingRoom, optional, physical, provider, replacement } from "../Lifecycle.js";
 import { readBack, whilePropagating } from "../Propagation.js";
 import type { Client } from "../Protocol/client.js";
 import type { AliyunRegion } from "../Region.js";
@@ -73,14 +73,22 @@ const get = Effect.fn(function* (c: Client, projectName: string, logstoreName: s
 export const logstoreProvider = provider(Logstore, (client) => ({
   stables: ["projectName", "logstoreName", "region", "arn"],
   diff: ({ olds, news, output }) =>
-    replacement<LogstoreProps>({ client, olds, news, output }, ["projectName", "logstoreName"]),
-  read: ({ output, olds }) =>
+    replacement<LogstoreProps>({ client, olds, news, output }, [
+      "projectName",
+      "logstoreName",
+    ]).pipe(
+      // A project that is replaced under its name takes the old logstore with it.
+      Effect.flatMap((diff) =>
+        makingRoom(diff, { client, olds, news, output }, ["projectName", "logstoreName"]),
+      ),
+    ),
+  read: ({ output, olds, previous }) =>
     Effect.gen(function* () {
       const { projectName, logstoreName } = output ?? olds ?? {};
       if (!projectName || !logstoreName) return;
       const c = yield* client(output?.region ?? olds?.region);
       const live = yield* get(c, projectName, logstoreName);
-      return live && !output ? Unowned(live) : live;
+      return live && !output ? unownedUnlessPrevious(live, previous, "arn") : live;
     }),
   reconcile: ({ id, instanceId, news, olds, output }) =>
     Effect.gen(function* () {

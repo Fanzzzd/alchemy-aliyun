@@ -3,6 +3,7 @@ import { Resource } from "alchemy/Resource";
 import { Effect } from "effect";
 import { z } from "zod";
 import { slsArn } from "../Arn.js";
+import { invalid } from "../Errors.js";
 import { makingRoom, optional, physical, provider, replacement } from "../Lifecycle.js";
 import { readBack } from "../Propagation.js";
 import type { Client } from "../Protocol/client.js";
@@ -34,6 +35,8 @@ export interface ProjectAttributes {
   description: string;
   /** The host that serves the logs of this project. */
   endpoint: string;
+  /** Whether the logs are in one zone or in several. */
+  dataRedundancyType?: z.infer<typeof redundancy>;
 }
 /**
  * A project of Simple Log Service, which holds logstores. Deleting it deletes all of
@@ -42,7 +45,11 @@ export interface ProjectAttributes {
 export type Project = Resource<"Aliyun.SLS.Project", ProjectProps, ProjectAttributes>;
 export const Project = Resource<Project>("Aliyun.SLS.Project");
 
-const schema = z.object({ projectName: z.string(), description: z.string().default("") });
+const schema = z.object({
+  projectName: z.string(),
+  description: z.string().default(""),
+  dataRedundancyType: redundancy.optional().catch(undefined),
+});
 const get = Effect.fn(function* (c: Client, projectName: string) {
   yield* checkNames(projectName);
   const row = yield* optional(c.sls("GetProject", "GET", "/", schema, { project: projectName }));
@@ -53,16 +60,19 @@ const get = Effect.fn(function* (c: Client, projectName: string) {
       arn: slsArn(c.region, yield* c.accountId, "project/" + projectName),
       description: row.description,
       endpoint: endpointHost.sls(c.region, projectName),
+      ...(row.dataRedundancyType ? { dataRedundancyType: row.dataRedundancyType } : {}),
     }
   );
 });
 export const projectProvider = provider(Project, (client) => ({
-  stables: ["projectName", "region", "arn", "endpoint"],
+  stables: ["projectName", "region", "arn", "endpoint", "dataRedundancyType"],
   diff: ({ olds, news, output }) =>
     replacement<ProjectProps>(
       { client, olds, news, output, identityDefaults: { dataRedundancyType: "LRS" } },
       ["projectName", "dataRedundancyType"],
-    ).pipe(Effect.map((diff) => makingRoom(diff, { olds, news }, ["projectName"]))),
+    ).pipe(
+      Effect.flatMap((diff) => makingRoom(diff, { client, olds, news, output }, ["projectName"])),
+    ),
   read: ({ output, olds, previous }) =>
     Effect.gen(function* () {
       const name = output?.projectName ?? olds?.projectName;
@@ -78,6 +88,11 @@ export const projectProvider = provider(Project, (client) => ({
       const { description = "", dataRedundancyType } = news;
       // A create that failed halfway leaves a project that state does not know yet.
       const live = output ?? (yield* get(c, projectName));
+      const redundant = live?.dataRedundancyType;
+      if (redundant && dataRedundancyType && redundant !== dataRedundancyType)
+        return yield* invalid(
+          `SLS project ${projectName} exists with dataRedundancyType ${redundant}, which cannot change. Use another projectName, or delete it first`,
+        );
       yield* live
         ? c.sls("UpdateProject", "PUT", "/", z.unknown(), {
             project: projectName,

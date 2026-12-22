@@ -3,7 +3,7 @@ import { Resource } from "alchemy/Resource";
 import { Effect } from "effect";
 import { z } from "zod";
 import { invalid } from "../Errors.js";
-import { optional, provider, replacement } from "../Lifecycle.js";
+import { makingRoom, optional, provider, replacement } from "../Lifecycle.js";
 import { readBack, whilePropagating } from "../Propagation.js";
 import type { Client } from "../Protocol/client.js";
 import type { AliyunRegion } from "../Region.js";
@@ -108,7 +108,12 @@ const bodyOf = ({ line, keys, maxTextLen = 2048 }: IndexProps) => ({
 export const indexProvider = provider(Index, (client) => ({
   stables: ["projectName", "logstoreName", "region"],
   diff: ({ olds, news, output }) =>
-    replacement<IndexProps>({ client, olds, news, output }, ["projectName", "logstoreName"]),
+    replacement<IndexProps>({ client, olds, news, output }, ["projectName", "logstoreName"]).pipe(
+      // A logstore or project that is replaced under its name takes the old index with it.
+      Effect.flatMap((diff) =>
+        makingRoom(diff, { client, olds, news, output }, ["projectName", "logstoreName"]),
+      ),
+    ),
   read: ({ output, olds }) =>
     Effect.gen(function* () {
       const { projectName, logstoreName } = output ?? olds ?? {};

@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import * as protocol from "../scripts/audit-protocol.mjs";
 import * as services from "../scripts/audit-services.mjs";
 import { activeTests } from "../scripts/lib/syntax.mjs";
@@ -294,9 +294,60 @@ describe("audit:services", () => {
     ["Aliyun.CR.GetAuthorizationToken", "acs:cr:*:*:repository/audit-target"],
     ["Aliyun.CR.GetAuthorizationToken", "acs:kms:*:*:instance/audit-target"],
   ])("refuses %s on %s, on which RAM does not check it", (id, resource) => {
-    expect(audit({ evaluated: evaluatedAs(id, { Resource: [resource] }) })).toEqual([
-      expect.stringContaining(`${id} asks for `),
+    const problems = audit({ evaluated: evaluatedAs(id, { Resource: [resource] }) });
+    expect(problems.length).toBeGreaterThan(0);
+    for (const problem of problems) expect(problem).toContain(`${id} asks for `);
+  });
+  it("tries a target with its resource name, and a secret with a key of its own", () => {
+    const formsOf = (id: string) => {
+      const cases = repository.evaluated[id];
+      if (typeof cases === "string") throw Error(cases);
+      return new Set(cases.map((c) => c.form?.when));
+    };
+    const placed = "for a target with its resource name";
+    for (const id of ["FC.InvokeFunction", "MNS.SendMessage", "SLS.GetLogs", "KMS.Decrypt"])
+      expect([...formsOf("Aliyun." + id)]).toEqual([undefined, placed]);
+    expect([...formsOf("Aliyun.KMS.PutSecretValue")]).toEqual([
+      undefined,
+      placed,
+      "for a secret with a key of its own",
+      "for a secret with its resource name and a key of its own",
     ]);
+    // The name of a bucket says all there is.
+    expect([...formsOf("Aliyun.OSS.GetObject")]).toEqual([undefined]);
+  });
+  describe.each([
+    ["Aliyun.FC.InvokeFunction", "functions/audit-target"],
+    ["Aliyun.KMS.Decrypt", "key/audit-target"],
+    ["Aliyun.MNS.ReceiveMessage", "/queues/audit-target/messages"],
+    ["Aliyun.SLS.PutLogs", "project/audit-project/logstore/audit-target"],
+    ["Aliyun.CR.GetAuthorizationToken", "instance/audit-target"],
+  ])("the region and the account of %s", (id, name) => {
+    const [named, unnamed] = [" for a target with its resource name", ""];
+    // A target that does not say where it is gets a grant that works wherever that is.
+    it.each([
+      ["audit-region:1234567890", named, true],
+      ["*:*", named, false],
+      ["*:1234567890", named, false],
+      ["audit-region:*", named, false],
+      ["cn-hongkong:1234567890", named, false],
+      ["*:*", unnamed, true],
+      ["cn-hongkong:*", unnamed, false],
+      ["audit-region:1234567890", unnamed, false],
+    ])("are compared with %s%s", (place, when, fits) => {
+      const cases = repository.evaluated[id];
+      if (typeof cases === "string") throw Error(cases);
+      const { Action, Resource } = cases[0].statements[0];
+      const resource = `acs:${String(Resource).split(":")[1]}:${place}:${name}`;
+      const changed = cases.map((c) =>
+        Boolean(c.form?.placed) === (when === named)
+          ? { ...c, statements: c.statements.map((s) => ({ ...s, Resource: [resource] })) }
+          : c,
+      );
+      expect(audit({ evaluated: { ...repository.evaluated, [id]: changed } })).toEqual(
+        fits ? [] : [`${id} asks for ${String(Action)} on "${resource}"${when}`],
+      );
+    });
   });
   it("finds a new service directory that is not wired up", () => {
     const files = {
@@ -368,6 +419,43 @@ describe("audit:protocol", () => {
     };
   };
   const signature = (error: string) => `is not signed as documented: ${error}`;
+  describe("when it looks at the requests later", () => {
+    afterEach(() => void vi.useRealTimers());
+    it.each([
+      ["an hour", 3_600_000],
+      ["a month", 30 * 86_400_000],
+    ])("still accepts them after %s", (_, later) => {
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + later });
+      expect(audit({})).toEqual([]);
+    });
+    /** Move the time at which the requests of a scenario arrived. */
+    const arriving = (from: string, late: (request: Request) => number) =>
+      audit({ captured: resend(from, (r) => ({ at: (r.at ?? 0) + late(r) })) });
+    const expiresIn = ({ search }: Request) =>
+      Number(new URLSearchParams(search).get("x-oss-expires")) * 1000;
+    it.each([
+      "Aliyun.OSS.PresignGetObject",
+      "Aliyun.OSS.PresignGetObject of a version",
+      "Aliyun.OSS.PresignPutObject",
+    ])("refuses a URL of %s that arrived after its last second", (from) => {
+      // The signature has no milliseconds, so the URL is up to a second older than it says.
+      expect(arriving(from, (r) => expiresIn(r) - 1000)).toEqual([]);
+      const problems = arriving(from, (r) => expiresIn(r) + 1000);
+      expect(problems).toEqual([`${from} in cn-hongkong ${signature("RequestExpired")}`]);
+    });
+    it.each([
+      ["ram GetRole", "InvalidTimeStamp.Expired"],
+      ["Aliyun.KMS.Decrypt", "InvalidTimeStamp.Expired"],
+      ["Aliyun.MNS.SendMessage", "RequestTimeTooSkewed"],
+      ["Aliyun.SLS.PutLogs", "RequestTimeTooSkewed"],
+      ["Aliyun.OSS.GetObject", "RequestTimeTooSkewed"],
+    ])("refuses %s when it arrived a quarter of an hour late or early", (from, error) => {
+      const problem = `${from} in cn-hongkong ${signature(error)}`;
+      expect(arriving(from, () => 890_000)).toEqual([]);
+      expect(arriving(from, () => 902_000)).toContain(problem);
+      expect(arriving(from, () => -902_000)).toContain(problem);
+    });
+  });
   it.each<[string, string, (r: Request) => Partial<Request>, string]>([
     ["plain HTTP", "ram GetRole", () => ({ protocol: "http:" }), "is sent over http:"],
     [

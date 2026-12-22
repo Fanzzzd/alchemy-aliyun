@@ -39,6 +39,77 @@ describe("Project", () => {
       expect(w.count("DeleteProject")).toBe(2);
     }),
   );
+  /** A project with a logstore and an index in it, all of them under names of your own. */
+  const filled = (change: Aliyun.SLS.ProjectProps) =>
+    Effect.gen(function* () {
+      const { projectName } = yield* SLS.Project("Logs", { ...project, ...change });
+      const { logstoreName } = yield* SLS.Logstore("Store", { projectName, logstoreName: "app" });
+      return yield* SLS.Index("Index", { projectName, logstoreName, line: {} });
+    });
+  const here = { region: "cn-hongkong" } as const;
+  it.each<[string, Aliyun.SLS.ProjectProps, Aliyun.SLS.ProjectProps]>([
+    ["starts to name the region it is in", {}, here],
+    ["stops naming the region it is in", here, {}],
+    ["says nothing about its region", {}, {}],
+  ])("makes room for a replacement that %s, with all that is in it", (_, before, after) =>
+    inCloud(async (w) => {
+      await w.deploy(filled(before));
+      const made = projectOf(w);
+      w.cloud.actions.length = 0;
+      const next = filled({ ...after, dataRedundancyType: "ZRS" });
+      expect((await w.deploy(next)).summary).toMatchObject({ replace: 3 });
+      const writes = w.cloud.actions.filter((action) => /^(?:Create|Delete|Update)/.test(action));
+      expect(writes.slice(0, 2)).toEqual(["DeleteProject", "CreateProject"]);
+      expect(writes.filter((action) => action.startsWith("Update"))).toEqual([]);
+      // Nothing that belongs to the old project is deleted from the new one.
+      expect(projectOf(w)).not.toBe(made);
+      expect(projectOf(w).dataRedundancyType).toBe("ZRS");
+      expect([...projectOf(w).logstores.keys()]).toEqual(["app"]);
+      expect(projectOf(w).logstores.get("app").index).toBeDefined();
+      expect((await w.deploy(next)).summary).toMatchObject({ noop: 3 });
+      expect(await w.drifted(next)).toEqual([]);
+    })(),
+  );
+  it(
+    "makes room when it is given the name it already has, and none for another region",
+    inCloud(async (w) => {
+      const { projects } = w.cloud.services;
+      await w.deploy(SLS.Project("Logs"));
+      const [projectName] = projects.keys();
+      const named = { projectName, dataRedundancyType: "ZRS" } as const;
+      expect((await w.deploy(SLS.Project("Logs", named))).summary).toMatchObject({ replace: 1 });
+      expect([...projects.values()]).toMatchObject([named]);
+      const writes = () => w.cloud.actions.filter((action) => /^(?:Create|Delete)/.test(action));
+      expect(writes()).toEqual(["CreateProject", "DeleteProject", "CreateProject"]);
+      // Without its name the new one is there before the old one goes.
+      await w.deploy(SLS.Project("Logs", { dataRedundancyType: "LRS" }));
+      expect(writes().slice(3)).toEqual(["CreateProject", "DeleteProject"]);
+      expect([...projects.keys()]).not.toContain(projectName);
+      expect(projects.size).toBe(1);
+    }),
+  );
+  it(
+    "does not take over a project that keeps its logs in another way",
+    inCloud(async (w) => {
+      const theirs = { ...project, description: "by hand", dataRedundancyType: "LRS" };
+      w.cloud.services.sls({
+        method: "POST",
+        host: "cn-hongkong.log.aliyuncs.com",
+        path: "/",
+        search: "",
+        headers: {},
+        body: JSON.stringify(theirs),
+      });
+      await expect(
+        w.adopt(SLS.Project("Logs", { ...project, dataRedundancyType: "ZRS" })),
+      ).rejects.toThrow(
+        "SLS project shop-logs exists with dataRedundancyType LRS, which cannot change",
+      );
+      expect(projectOf(w)).toMatchObject(theirs);
+      await w.adopt(SLS.Project("Logs", { ...project, dataRedundancyType: "LRS" }));
+      expect(projectOf(w).description).toBe("");
+    }),
+  );
   it(
     "takes over a project only when told to",
     inCloud(async (w) => {

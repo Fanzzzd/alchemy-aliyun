@@ -77,7 +77,8 @@ function furnish(services, region) {
   ];
   for (const { status, body } of answers)
     if (status >= 300) throw new Error("The scenarios have nothing to work on: " + body);
-  const NextVisibleTime = Date.now() + 60_000;
+  // Longer than the scenarios take on the slowest machine.
+  const NextVisibleTime = Date.now() + 86_400_000;
   for (const ReceiptHandle of [RECEIPT, RECEIPT])
     services.queues.get("audit-queue").messages.push({ ReceiptHandle, NextVisibleTime });
 }
@@ -188,6 +189,7 @@ const withEnvironment = (variables) => (effect) =>
 
 /** @param {string} url @param {RequestInit} init @returns {Promise<Omit<Captured, "from" | "region" | "account">>} */
 async function onWire(url, init) {
+  const at = Date.now();
   const { protocol, host, pathname, search } = new URL(url);
   return {
     protocol,
@@ -198,6 +200,8 @@ async function onWire(url, init) {
     // `fetch` takes the host from the URL, whatever the headers say.
     headers: { ...init.headers, host },
     body: new Uint8Array(init.body ? await new Response(init.body).arrayBuffer() : 0),
+    // Signatures expire, and nobody knows how much later they are checked.
+    at,
   };
 }
 

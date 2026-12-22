@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Effect, Redacted } from "effect";
 import * as Aliyun from "../src/index.ts";
+import { otherHosts, Worker } from "./otherCloud.ts";
 import { inCloud, nodeFunction, text, type Bindings, type World } from "./world.ts";
 
 const { FC, KMS } = Aliyun;
@@ -88,6 +89,37 @@ const asAccount = <A>(
     w.cloud.services.addKey("data");
     await check(await w.runWith(w.accountEnvironment, program), w);
   });
+/** Deploy a function that may do what `bind` asks for, in an account with keys, an alias and secrets. */
+const withKeys = (
+  bind: Effect.Effect<unknown, never, Bindings>,
+  test: (w: World) => Promise<void>,
+) =>
+  inCloud(async (w) => {
+    const { addKey, rpc } = w.cloud.services;
+    for (const id of ["data", "other"]) addKey(id);
+    rpc("kms", "CreateAlias", { AliasName: "alias/app", KeyId: "data" });
+    const secret = { VersionId: "1", SecretData: "one" };
+    rpc("kms", "CreateSecret", { ...secret, SecretName: "plain" });
+    rpc("kms", "CreateSecret", { ...secret, SecretName: "sealed", EncryptionKeyId: "alias/app" });
+    await w.deploy(
+      FC.Function(
+        "App",
+        Effect.as(bind, { ...nodeFunction, functionName: "app" }).pipe(
+          Effect.provide(KMS.bindings),
+        ) as never,
+      ),
+    );
+    await test(w);
+  });
+const arnOf = (resource: string) => "acs:kms:cn-hongkong:123456:" + resource;
+/** The grants of the function in short, as `<action> <resource>`. */
+const grantsOf = (w: World) =>
+  w
+    .grantsOf("app")
+    .flatMap(({ Action, Resource }) =>
+      [Action].flat().flatMap((action) => [Resource].flat().map((r) => `${action} ${r}`)),
+    )
+    .toSorted();
 const data = { keyId: "data" };
 const plain = (bytes: Redacted.Redacted<Uint8Array>) => text(Redacted.value(bytes));
 
@@ -159,6 +191,158 @@ describe("Decrypt", () => {
         expect(none).toMatchObject({ code: "InvalidParameter" });
       },
     ),
+  );
+});
+
+describe("Decrypt for a role that may use two keys", () => {
+  const keys = { data: arnOf("key/data"), other: arnOf("key/other") };
+  const both = Effect.gen(function* () {
+    yield* KMS.Decrypt({ keyId: "data", arn: keys.data });
+    yield* KMS.Decrypt({ keyId: "other", arn: keys.other });
+  });
+  it.each<[string, Aliyun.KMS.KeyRef]>([
+    ["its ID", data],
+    ["its resource name", { keyId: keys.data }],
+    ["both", { keyId: "data", arn: keys.data }],
+    ["an alias and its resource name", { keyId: "alias/app", arn: keys.data }],
+  ])("opens the data of its own key alone, named by %s", (_, key) =>
+    withKeys(both, async (w) => {
+      const { own, foreign } = await w.runWith(
+        w.accountEnvironment,
+        Effect.gen(function* () {
+          return {
+            own: yield* (yield* KMS.Encrypt(data))({ plaintext: "mine" }),
+            foreign: yield* (yield* KMS.Encrypt({ keyId: "other" }))({ plaintext: "theirs" }),
+          };
+        }),
+      );
+      w.cloud.decisions.length = 0;
+      const [opened, refused, elsewhere] = await w.runIn(
+        "app",
+        Effect.gen(function* () {
+          const decrypt = yield* KMS.Decrypt(key);
+          const other = yield* KMS.Decrypt({ keyId: "other" });
+          return [
+            yield* decrypt(own),
+            yield* Effect.flip(decrypt(foreign)),
+            yield* other(foreign),
+          ] as const;
+        }),
+      );
+      expect(plain(opened.plaintext)).toBe("mine");
+      expect(plain(elsewhere.plaintext)).toBe("theirs");
+      // RAM lets all three through, so the binding is what refuses.
+      expect(w.count("Decrypt")).toBe(3);
+      expect(w.cloud.decisions.every((decision) => decision.allowed)).toBe(true);
+      expect(refused).toBeInstanceOf(Aliyun.AliyunValidationError);
+      expect(refused).toMatchObject({
+        message: "KMS decrypted this data with key other, but this binding is for key data",
+      });
+      const shown = JSON.stringify(refused) + String(refused);
+      for (const secret of ["theirs", Buffer.from("theirs").toString("base64")])
+        expect(shown).not.toContain(secret);
+    })(),
+  );
+  it(
+    "compares the key of a resource too, whose ID the host has in its environment",
+    inCloud(async (w) => {
+      let decrypt!: Effect.Success<ReturnType<typeof KMS.Decrypt>>;
+      let read!: Effect.Success<ReturnType<typeof KMS.GetSecretValue>>;
+      const app = Effect.gen(function* () {
+        const own = yield* KMS.Key("Own");
+        const foreign = yield* KMS.Key("Foreign");
+        const secret = yield* KMS.Secret("Password", {
+          secretData: Redacted.make("one"),
+          encryptionKeyId: foreign.keyId,
+        });
+        yield* Worker(
+          "Api",
+          {},
+          Effect.gen(function* () {
+            decrypt = yield* KMS.Decrypt(own);
+            // It brings the permission to decrypt with the other key.
+            read = yield* KMS.GetSecretValue(secret);
+            return {};
+          }).pipe(Effect.provide(KMS.bindings)),
+        );
+        return { own: own.keyId, foreign: foreign.keyId };
+      });
+      const { own, foreign } = Object((await w.deploy(app)).outputs);
+      const seal = (keyId: string) =>
+        w.runWith(
+          w.accountEnvironment,
+          Effect.flatMap(KMS.Encrypt({ keyId }), (encrypt) => encrypt({ plaintext: keyId })),
+        );
+      const [mine, theirs] = [await seal(own), await seal(foreign)];
+      w.cloud.decisions.length = 0;
+      vi.stubGlobal("__ALCHEMY_RUNTIME__", true);
+      try {
+        const [opened, refused, value] = await w.runWith(
+          {
+            ...otherHosts.get("Api"),
+            ALIBABA_CLOUD_ENDPOINT_OVERRIDE: w.cloud.credentials.endpointOverride,
+          },
+          Effect.all([decrypt(mine), Effect.flip(decrypt(theirs)), read()], { concurrency: 1 }),
+        );
+        expect(plain(opened.plaintext)).toBe(own);
+        expect(refused).toMatchObject({
+          message: `KMS decrypted this data with key ${foreign}, but this binding is for key ${own}`,
+        });
+        expect(Redacted.value(value.secretData)).toBe("one");
+        expect(w.cloud.decisions.every((decision) => decision.allowed)).toBe(true);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }),
+  );
+  it.each([{ keyId: "alias/app" }, { keyId: "alias/app", arn: arnOf("alias/app") }])(
+    "does not guess the key of %j, and sends nothing",
+    (key) =>
+      withKeys(both, async (w) => {
+        const program = Effect.gen(function* () {
+          return yield* Effect.flip((yield* KMS.Decrypt(key))({ ciphertextBlob: "YQ==" }));
+        });
+        expect(await w.runIn("app", program)).toMatchObject({
+          message: expect.stringMatching(/alias\/app does not tell which key it is/),
+        });
+        expect(w.count("Decrypt")).toBe(0);
+      })(),
+  );
+});
+
+describe("a key named by its alias", () => {
+  const alias = { keyId: "alias/app" };
+  const bindAll = (key: Aliyun.KMS.KeyRef) =>
+    Effect.all([KMS.Encrypt(key), KMS.GenerateDataKey(key), KMS.Decrypt(key)]);
+  const attempts = (w: World, key: Aliyun.KMS.KeyRef) =>
+    w.runWith(
+      w.accountEnvironment,
+      Effect.gen(function* () {
+        const sealed = yield* (yield* KMS.Encrypt(alias))({ plaintext: "a" });
+        return {
+          Encrypt: Effect.flatMap(KMS.Encrypt(key), (encrypt) => encrypt({ plaintext: "a" })),
+          GenerateDataKey: Effect.flatMap(KMS.GenerateDataKey(key), (generate) => generate()),
+          Decrypt: Effect.flatMap(KMS.Decrypt(key), (decrypt) => decrypt(sealed)),
+        };
+      }),
+    );
+  const named = { ...alias, arn: arnOf("key/data") };
+  it(
+    "is granted by its resource name, which RAM checks",
+    withKeys(bindAll(named), async (w) => {
+      const names = ["Encrypt", "GenerateDataKey", "Decrypt"];
+      expect(grantsOf(w)).toEqual(names.map((name) => `kms:${name} ${named.arn}`).toSorted());
+      expect(await w.permittedIn("app", await attempts(w, named))).toEqual(names);
+      // The alias now stands for a key that nobody granted.
+      w.cloud.services.rpc("kms", "UpdateAlias", { AliasName: "alias/app", KeyId: "other" });
+      expect(await w.permittedIn("app", await attempts(w, named))).toEqual([]);
+    }),
+  );
+  it(
+    "is not granted by the alias",
+    withKeys(bindAll(alias), async (w) => {
+      expect(await w.permittedIn("app", await attempts(w, named))).toEqual([]);
+    }),
   );
 });
 
@@ -255,6 +439,115 @@ describe("PutSecretValue", () => {
           SecretData: "Zm91cg==",
           SecretDataType: "binary",
         });
+      },
+    ),
+  );
+});
+
+describe("a secret with a key of its own", () => {
+  const attempts = (
+    secretName: string,
+  ): Record<string, Effect.Effect<unknown, unknown, Bindings>> => ({
+    GetSecretValue: Effect.flatMap(KMS.GetSecretValue({ secretName }), (get) => get()),
+    PutSecretValue: Effect.flatMap(KMS.PutSecretValue({ secretName }), (put) =>
+      put({ secretData: "two" }),
+    ),
+  });
+  const operations = [
+    ["GetSecretValue", "Decrypt"],
+    ["PutSecretValue", "GenerateDataKey"],
+  ] as const;
+  it.each(operations)("lets %s use that key alone, with kms:%s", (name, onKey) =>
+    inCloud(async (w) => {
+      const { keyId } = Object(
+        (
+          await w.deploy(
+            Effect.gen(function* () {
+              const key = yield* KMS.Key("Vault");
+              yield* KMS.Key("Other");
+              const secret = yield* KMS.Secret("Password", {
+                secretName: "password",
+                secretData: Redacted.make("one"),
+                encryptionKeyId: key.keyId,
+              });
+              yield* FC.Function(
+                "App",
+                Effect.gen(function* () {
+                  yield* KMS[name](secret);
+                  return { ...nodeFunction, functionName: "app" };
+                }).pipe(Effect.provide(KMS.bindings)) as never,
+              );
+              return { keyId: key.keyId };
+            }),
+          )
+        ).outputs,
+      );
+      expect(grantsOf(w)).toEqual(
+        [
+          `kms:${name} ${arnOf("secret/password")}`,
+          `kms:${onKey} ${arnOf("key/" + keyId)}`,
+        ].toSorted(),
+      );
+      expect(await w.permittedIn("app", attempts("password"))).toEqual([name]);
+      w.refuseTo("app", "kms:" + onKey);
+      expect(await w.permittedIn("app", attempts("password"))).toEqual([]);
+    })(),
+  );
+  describe.each(operations)("that %s names by reference", (name, onKey) => {
+    const arn = arnOf("secret/sealed");
+    it.each<[string, Aliyun.KMS.SecretRef, string[]]>([
+      [
+        "its name and its key",
+        { secretName: "sealed", encryptionKeyId: "data" },
+        ["acs:kms:*:*:secret/sealed", "acs:kms:*:*:key/data"],
+      ],
+      [
+        "its resource name and its key",
+        { secretName: "sealed", arn, encryptionKeyId: "data" },
+        [arn, arnOf("key/data")],
+      ],
+      [
+        "its resource name and that of its key",
+        { secretName: "sealed", arn, encryptionKeyId: arnOf("key/data") },
+        [arn, arnOf("key/data")],
+      ],
+    ])("is granted by %s", (_, secret, [own, key]) =>
+      withKeys(KMS[name](secret), async (w) => {
+        expect(grantsOf(w)).toEqual([`kms:${name} ${own}`, `kms:${onKey} ${key}`].toSorted());
+        expect(await w.permittedIn("app", attempts("sealed"))).toEqual([name]);
+        // The permission on the key opens no other secret.
+        expect(await w.permittedIn("app", attempts("plain"))).toEqual([]);
+      })(),
+    );
+    it.each<[string, Partial<Aliyun.KMS.SecretRef>]>([
+      ["does not name its key", {}],
+      ["names another key", { encryptionKeyId: "other" }],
+    ])("is refused when the reference %s", (_, more) =>
+      withKeys(KMS[name]({ secretName: "sealed", ...more }), async (w) => {
+        w.cloud.decisions.length = 0;
+        expect(await w.permittedIn("app", attempts("sealed"))).toEqual([]);
+        expect(w.cloud.decisions.filter((d) => !d.allowed)).toContainEqual(
+          expect.objectContaining({ action: "kms:" + onKey, resource: arnOf("key/data") }),
+        );
+      })(),
+    );
+    it(
+      "asks for nothing on a key when KMS manages it",
+      withKeys(KMS[name]({ secretName: "plain" }), async (w) => {
+        expect(grantsOf(w)).toEqual([`kms:${name} acs:kms:*:*:secret/plain`]);
+        expect(await w.permittedIn("app", attempts("plain"))).toEqual([name]);
+      }),
+    );
+  });
+  it(
+    "is granted twice when two references differ in the key alone",
+    withKeys(
+      Effect.all([
+        KMS.GetSecretValue({ secretName: "sealed" }),
+        KMS.GetSecretValue({ secretName: "sealed", encryptionKeyId: "data" }),
+      ]),
+      async (w) => {
+        expect(await w.permittedIn("app", attempts("sealed"))).toEqual(["GetSecretValue"]);
       },
     ),
   );
