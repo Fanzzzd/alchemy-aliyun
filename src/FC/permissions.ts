@@ -60,12 +60,25 @@ export const policyNameFor = (
     return [names.policy, ...[roleName, text].map((s) => sha256(s).slice(0, 8))].join("-");
   });
 
-const putManagedRole = (c: Client, roleName: string) =>
-  putRole(c, {
-    roleName,
-    trust: trustServices("fc.aliyuncs.com"),
-    description: "Created by Alchemy for one Function Compute function",
-  });
+/**
+ * Whether Function Compute cannot use the role yet. A new role takes a moment to
+ * reach it. A caller without permission does not get it by waiting, so that
+ * fails at once. An `AccessDenied` that says neither counts as a delay only for
+ * a role this deployment created or gave its permissions.
+ */
+export const rolePending = (staged: boolean) => (e: unknown) =>
+  e instanceof AliyunApiError &&
+  (e.reason === "RoleNotAssumable" ||
+    (staged && e.code === "AccessDenied" && e.reason === undefined));
+/** Who takes on a role that Alchemy creates, and what the role says about itself. */
+export interface ManagedRole {
+  service: string;
+  description: string;
+}
+const FUNCTION_ROLE: ManagedRole = {
+  service: "fc.aliyuncs.com",
+  description: "Created by Alchemy for one Function Compute function",
+};
 /** Take back what a failed deployment did. The failure itself is what the caller has to see. */
 const compensate = <A, E, R>(what: string, undo: Effect.Effect<A, E, R>) =>
   undo.pipe(
@@ -177,9 +190,12 @@ export const withPermissions = Effect.fn(function* <A, R>(
     settle: Effect.Effect<A, AliyunError, R>;
     /** Whether it is sure that the function still runs with the role it had, and that is another one. */
     keptOldRole: Effect.Effect<boolean, AliyunError, R>;
+    /** Without it a function takes on the role itself. */
+    role?: ManagedRole;
   },
 ) {
   const { next, statements, write, settle, keptOldRole } = options;
+  const { service, description } = options.role ?? FUNCTION_ROLE;
   // Whatever RAM would not take has to fail before anything changes.
   yield* policyText(next.policyName, yield* checked(() => policyFromStatements(statements)));
   const before = yield* readBound(c, next);
@@ -201,7 +217,12 @@ export const withPermissions = Effect.fn(function* <A, R>(
       ),
     );
   yield* Effect.gen(function* () {
-    if (next.managedRole) yield* putManagedRole(c, next.roleName);
+    if (next.managedRole)
+      yield* putRole(c, {
+        roleName: next.roleName,
+        trust: trustServices(service),
+        description,
+      });
     yield* grantBound(c, next, statements);
   }).pipe(whenFailed(() => undo(Effect.succeed(true))));
   yield* write.pipe(

@@ -116,6 +116,7 @@ import * as Alchemist from "alchemy-aliyun/Alchemist";
 import * as Arn from "alchemy-aliyun/Arn";
 import * as Bindings from "alchemy-aliyun/Bindings";
 import * as RAM from "alchemy-aliyun/RAM";
+import * as KVStore from "alchemy-aliyun/KVStore";
 import * as KMS from "alchemy-aliyun/KMS";
 import * as MNS from "alchemy-aliyun/MNS";
 import * as SLS from "alchemy-aliyun/SLS";
@@ -138,6 +139,33 @@ export const stack = Alchemy.Stack(
     const queue = yield* MNS.Queue("Queue", {});
     const project = yield* SLS.Project("Logs", {});
     const store = yield* SLS.Logstore("Store", { projectName: project.projectName });
+    const vpc = yield* VPC.Vpc("Network", { cidrBlock: "10.0.0.0/16" });
+    const zoneId = "cn-hongkong-b";
+    const vswitch = yield* VPC.VSwitch("Private", {
+      vpcId: vpc.vpcId,
+      zoneId,
+      cidrBlock: "10.0.1.0/24",
+    });
+    const eip = yield* VPC.Eip("Address", { bandwidth: 5 });
+    const gateway = yield* VPC.NatGateway("Nat", {
+      vpcId: vpc.vpcId,
+      vSwitchId: vswitch.vSwitchId,
+      allocationIds: [eip.allocationId],
+    });
+    yield* VPC.SnatEntry("Egress", {
+      snatTableId: gateway.snatTableId,
+      sourceVSwitchId: vswitch.vSwitchId,
+      snatIps: [eip.ipAddress],
+    });
+    const cache = yield* KVStore.Instance("Cache", {
+      vpcId: vpc.vpcId,
+      vSwitchId: vswitch.vSwitchId,
+      zoneId,
+      instanceClass: "redis.shard.small.2.ce",
+      password: Redacted.make("Smoke-test-1"),
+      securityIps: ["10.0.1.0/24"],
+    });
+    const zone = yield* DNS.Domain("Zone", { domainName: "example.com" });
     const app = yield* FC.Function(
       "App",
       Effect.gen(function* () {
@@ -145,6 +173,8 @@ export const stack = Alchemy.Stack(
         yield* KMS.GetSecretValue(secret);
         yield* MNS.SendMessage(queue, { internal: true });
         yield* SLS.PutLogs(store);
+        yield* DNS.DescribeDomainRecords(zone);
+        yield* DNS.AddDomainRecord(zone);
         yield* CR.GetAuthorizationToken({ instanceId: "cri-smoke" });
         return {
           runtime: "nodejs22" as const,
@@ -155,11 +185,19 @@ export const stack = Alchemy.Stack(
         };
       }).pipe(
         Effect.provide(
-          Layer.mergeAll(OSS.GetObjectHttp, KMS.bindings, MNS.bindings, SLS.bindings, CR.bindings),
+          Layer.mergeAll(
+            OSS.GetObjectHttp,
+            DNS.bindings,
+            KMS.bindings,
+            MNS.bindings,
+            SLS.bindings,
+            CR.bindings,
+          ),
         ),
       ),
     );
-    return { bucket: bucket.bucketName, app: app.arn };
+    yield* OSS.BucketEventSource("Events", { bucket, function: app, prefix: "in/" });
+    return { bucket: bucket.bucketName, app: app.arn, cache: cache.host };
   }),
 );
 
@@ -177,6 +215,7 @@ if (manifest.name !== "alchemy-aliyun") throw new Error("Unexpected name");
 if (FC.Function !== Aliyun.FC.Function) throw new Error("FC mismatch");
 if (DNS.Record !== Aliyun.DNS.Record) throw new Error("DNS mismatch");
 if (VPC.Vpc !== Aliyun.VPC.Vpc) throw new Error("VPC mismatch");
+if (KVStore.Instance !== Aliyun.KVStore.Instance) throw new Error("KVStore mismatch");
 if (OSS.Bucket !== Aliyun.OSS.Bucket) throw new Error("OSS mismatch");
 if (RDS.ServerlessPostgres !== Aliyun.RDS.ServerlessPostgres) {
   throw new Error("RDS mismatch");
@@ -230,6 +269,7 @@ import * as Alchemist from "alchemy-aliyun/Alchemist";
 import * as Arn from "alchemy-aliyun/Arn";
 import * as Bindings from "alchemy-aliyun/Bindings";
 import * as RAM from "alchemy-aliyun/RAM";
+import * as KVStore from "alchemy-aliyun/KVStore";
 import * as KMS from "alchemy-aliyun/KMS";
 import * as MNS from "alchemy-aliyun/MNS";
 import * as SLS from "alchemy-aliyun/SLS";
@@ -241,7 +281,12 @@ const assertions = [
   manifest.name === "alchemy-aliyun",
   FC.Function === Aliyun.FC.Function,
   DNS.Record === Aliyun.DNS.Record,
+  DNS.Domain === Aliyun.DNS.Domain,
+  DNS.bindings === Aliyun.DNS.bindings,
   VPC.Vpc === Aliyun.VPC.Vpc,
+  VPC.NatGateway === Aliyun.VPC.NatGateway,
+  KVStore.Instance === Aliyun.KVStore.Instance,
+  OSS.BucketEventSource === Aliyun.OSS.BucketEventSource,
   OSS.Bucket === Aliyun.OSS.Bucket,
   OSS.GetObject === Aliyun.OSS.GetObject,
   OSS.bindings === Aliyun.OSS.bindings,

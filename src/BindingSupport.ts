@@ -2,7 +2,8 @@ import type { Input } from "alchemy/Input";
 import * as Output from "alchemy/Output";
 import { isResource, type ResourceLike } from "alchemy/Resource";
 import { CurrentRuntimeContext, RuntimeContext } from "alchemy/RuntimeContext";
-import { Effect } from "effect";
+import { Effect, Option } from "effect";
+import { AliyunEnvironment } from "./Environment.js";
 import { invalid, type AliyunValidationError } from "./Errors.js";
 
 /**
@@ -14,6 +15,20 @@ export const labelOf = <Reference extends object>(
   target: ResourceLike | Reference,
   nameOf: (reference: Reference) => string,
 ): string => (isResource(target) ? target.LogicalId : nameOf(target as Reference));
+
+/**
+ * The account that deploys. A grant on something that only has a name says this, and not `*`,
+ * which would be every account.
+ */
+export const deployAccount: Output.Output<string> = Output.fromEffect(
+  Effect.gen(function* () {
+    const client = yield* Effect.serviceOption(AliyunEnvironment);
+    if (Option.isNone(client))
+      return yield* invalid("A grant needs the account that deploys, and there is none");
+    const { accountId } = yield* client.value();
+    return yield* accountId;
+  }).pipe(Effect.orDie),
+);
 
 /** Apply `change` to a value that may still be a resource attribute. */
 export const mapInput = <A, B>(value: Input<A>, change: (value: A) => B): Input<B> =>

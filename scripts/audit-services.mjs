@@ -6,19 +6,21 @@
 // - every resource has a provider that can read, write and delete it;
 // - every binding has an `<Name>Http` layer;
 // - an active test with an `expect` uses every resource and every binding, and
-//   the one of a binding is in its `describe("<Name>")` block;
+//   the one of a binding is in its `describe("<Name>")` block. The comparison of
+//   exports in test/exports.test.ts does not count;
 // - every binding is run with its targets as the only arguments, with `undefined` for
 //   its options, and with every combination of options that are missing, undefined,
 //   false, true or text. It may only ask for named actions on the one target it is
 //   bound to, and only `true` turns an option on;
 // - all of that is done for a target that only has a name, which allows any region and
 //   account, and for one with its resource name, which allows no other. A secret is also
-//   tried with a key of its own;
+//   tried with a key of its own. A domain with only a name is in the account that deploys,
+//   and a DNS binding has to refuse everything that is not one domain, such as `*`;
 // - every grant in src/ is written out. An action that is not a plain literal, or
 //   a list of grants this audit cannot read, is a problem. So is a grant in the
 //   source that no combination of options asks for, or one that only shows up
 //   when the binding runs;
-// - a binding to KMS, Message Service, Log Service or Container Registry asks for the
+// - a binding to KMS, Message Service, Log Service, Container Registry or DNS asks for the
 //   actions that the requests in scripts/lib/scenarios.mjs need, and for no other.
 //
 // An API that has no resource says so in a comment above its grant:
@@ -26,7 +28,17 @@
 //
 // The exports, the registry and the grants come from dist/, so run the build first.
 import { Effect, Layer } from "effect";
-import { evaluateBinding, PLACE, PROJECT, SECRET_KEY, TARGET } from "./lib/bindings.mjs";
+import {
+  DEPLOYER,
+  DOMAIN,
+  evaluateBinding,
+  grantsOnWrong,
+  PLACE,
+  PROJECT,
+  SECRET_KEY,
+  TARGET,
+  WRONG_DOMAINS,
+} from "./lib/bindings.mjs";
 import { grantedOn, permissionOf, secretKeyPermissionOf } from "./lib/official.mjs";
 import { exportProblem, importBuilt, main, readManifest, readTree } from "./lib/repository.mjs";
 import * as scenarios from "./lib/scenarios.mjs";
@@ -45,6 +57,8 @@ import {
 
 /** Directories in src/ that declare no cloud resource or binding. */
 const SUPPORT = new Set(["Alchemist", "Protocol", "StateStore"]);
+/** It compares the entry points of the package, which says nothing about what a resource does. */
+const EXPORTS_TEST = "test/exports.test.ts";
 const PLACEHOLDER = /not (?:yet )?implemented|\bTODO\b|\bFIXME\b/i;
 const ID = /^Aliyun\.(\w+)\.(\w+)$/;
 const ACTION = /^[a-z][a-z0-9-]*:[A-Z][A-Za-z0-9]+$/;
@@ -55,18 +69,24 @@ const ON_TARGET = {
   oss: new RegExp(`^${TARGET}(?:/.*)?$`),
   fc: new RegExp(`^functions/${TARGET}$`),
 };
+/** Services that are the same in every region. The field for it is empty in their names. */
+const WITHOUT_REGION = new Set(["alidns"]);
+/** What a binding of a service is evaluated for. */
+const targetOf = (service) => (service === "alidns" ? DOMAIN : TARGET);
 /**
  * Whether `resource` is the one target of a binding, in the form RAM checks `actions` on.
- * Only a target that does not say where it is may be in any region and account.
+ * Only a target that does not say where it is may be in any region and account. A domain is in
+ * the account that deploys unless it says something else.
  */
 function isOnTarget(resource, actions, { form, onKey }) {
   const [, service, region, account, name] =
     /^acs:([a-z]+):([^:]*):([^:]*):(.+)$/.exec(resource) ?? [];
-  const place = form?.placed ? PLACE : { region: "*", account: "*" };
-  if (region !== place.region || account !== place.account) return false;
+  const global = WITHOUT_REGION.has(service);
+  const place = form?.placed ? PLACE : { region: "*", account: global ? DEPLOYER : "*" };
+  if (region !== (global ? "" : place.region) || account !== place.account) return false;
   return actions.every((action) => {
     if (typeof action !== "string" || action.split(":")[0] !== service) return false;
-    const target = onKey.has(action) ? SECRET_KEY : TARGET;
+    const target = onKey.has(action) ? SECRET_KEY : targetOf(service);
     const documented = grantedOn(action, { target, project: PROJECT });
     return documented === undefined ? ON_TARGET[service]?.test(name) : documented === name;
   });
@@ -208,7 +228,7 @@ const enabledIn = (options = {}) =>
  */
 function neededBy(id) {
   const [, name] = ID.exec(id) ?? [];
-  const service = name?.toLowerCase();
+  const service = name === "DNS" ? "alidns" : name?.toLowerCase();
   const operations = Object.entries(scenarios.CALLS)
     .filter(([from]) => scenarios.idOf(from) === id)
     .map(([, { sends }]) => sends.split(" ")[0]);
@@ -224,14 +244,15 @@ function neededBy(id) {
 function formsOf(id) {
   const { actions, onKey } = neededBy(id);
   const [action] = actions ?? [];
-  const names = { target: TARGET, project: PROJECT };
+  const service = action?.split(":")[0] ?? "fc";
+  const names = { target: targetOf(service), project: PROJECT };
   const path =
     ID.exec(id)?.[1] === "FC"
       ? "functions/" + TARGET
       : // A queue holds its messages, and only they are what RAM checks.
         action && grantedOn(action, names)?.replace(/\/messages$/, "");
-  const service = action?.split(":")[0] ?? "fc";
-  const arn = `acs:${service}:${PLACE.region}:${PLACE.account}:${path}`;
+  const region = WITHOUT_REGION.has(service) ? "" : PLACE.region;
+  const arn = `acs:${service}:${region}:${PLACE.account}:${path}`;
   const placed = {
     when: "for a target with its resource name",
     fields: { arn, instanceArn: arn, region: PLACE.region },
@@ -333,15 +354,17 @@ function evaluationProblems({ id, path }, cases, actions) {
  *   registered: Record<string, string[]>,
  *   exported: Record<string, { root: string[], subpath: string[], ids: Record<string, string> }>,
  *   evaluated: Record<string, import("./lib/bindings.mjs").Case[] | string>,
+ *   unrefused: Record<string, { target: object, statements: any[] }[]>,
  * }} repository `registered` has the functions of each provider, `ids` the
- * resources and bindings a service exports, and `evaluated` what each binding
- * asked for, or why it could not be run.
+ * resources and bindings a service exports, `evaluated` what each binding
+ * asked for, or why it could not be run, and `unrefused` what it asked for on
+ * a target that it has to refuse.
  */
-export function auditServices({ files, exports, registered, exported, evaluated }) {
+export function auditServices({ files, exports, registered, exported, evaluated, unrefused }) {
   const problems = [];
   const sources = Object.entries(files).filter(([path]) => path.startsWith("src/"));
   const tests = Object.entries(files)
-    .filter(([path]) => path.endsWith(".test.ts"))
+    .filter(([path]) => path.endsWith(".test.ts") && path !== EXPORTS_TEST)
     .flatMap(([, text]) => activeTests(text));
   const uses = ({ paths }, service, name) =>
     paths.has(`${service}.${name}`) || paths.has(`Aliyun.${service}.${name}`);
@@ -411,6 +434,10 @@ export function auditServices({ files, exports, registered, exported, evaluated 
         );
       const implementation = `src/${service}/${name}Http.ts`;
       if (!grants[implementation]) problems.push(`${path}: ${implementation} is missing`);
+      for (const { target, statements } of unrefused[id] ?? [])
+        problems.push(
+          `${id} takes ${JSON.stringify(target)} and asks for ${JSON.stringify(statements.map(({ Resource }) => Resource).flat())}`,
+        );
       const cases = evaluated[id];
       if (!Array.isArray(cases))
         problems.push(`${id} could not be run: ${cases ?? "it has no implementation"}`);
@@ -458,7 +485,12 @@ export async function collect() {
 
   const files = { ...readTree("src", ".ts"), ...readTree("test", ".ts") };
   const exported = {},
-    evaluated = {};
+    evaluated = {},
+    unrefused = {};
+  // The bindings run without a cloud, but in an account.
+  const deployer = Layer.succeed(root.AliyunEnvironment, () =>
+    Effect.succeed({ accountId: Effect.succeed(DEPLOYER) }),
+  );
   for (const [subpath, target] of Object.entries(exports)) {
     const service = subpath.slice(2);
     if (!target.import || !files[`src/${service}/index.ts`]) continue;
@@ -473,12 +505,13 @@ export async function collect() {
     };
     for (const [name, id] of Object.entries(ids)) {
       if (module[name].Type || !module[name + "Http"]) continue;
-      evaluated[id] = await evaluateBinding(module[name], module[name + "Http"], formsOf(id)).catch(
-        String,
-      );
+      const layer = Layer.merge(module[name + "Http"], deployer);
+      evaluated[id] = await evaluateBinding(module[name], layer, formsOf(id)).catch(String);
+      if (service === "DNS")
+        unrefused[id] = await grantsOnWrong(module[name], layer, WRONG_DOMAINS);
     }
   }
-  return { files, exports, registered, exported, evaluated };
+  return { files, exports, registered, exported, evaluated, unrefused };
 }
 
 await main(import.meta, "audit-services", async () => {

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Effect, Layer } from "effect";
 import * as Aliyun from "../src/index.ts";
-import { inCloud, nodeFunction, type World } from "./world.ts";
+import { inCloud, nodeFunction, permissions, type World } from "./world.ts";
 
 const { FC, OSS, RAM } = Aliyun;
 const refused = { status: 400, code: "InvalidArgument" };
@@ -9,18 +9,6 @@ const conflict = { status: 409, code: "ResourceConflict" };
 const broken = { status: 500, code: "InternalServerError" };
 /** A server error at every attempt. */
 const lost = Array.from({ length: 5 }, () => broken);
-/** Every role with its policies, and every statement of every policy. */
-const permissions = (w: World) => ({
-  roles: Object.fromEntries(
-    [...w.cloud.ram.roles].map(([name, role]) => [name, [...role.attached].toSorted()]),
-  ),
-  policies: Object.fromEntries(
-    [...w.cloud.ram.policies].map(([name, policy]) => [
-      name,
-      JSON.parse(policy.versions.find((v) => v.IsDefaultVersion)?.PolicyDocument ?? "").Statement,
-    ]),
-  ),
-});
 const rowOf = (w: World) => w.cloud.fc.get("/2023-03-30/functions/app") ?? {};
 const roleOf = (w: World) => rowOf(w).role;
 const actionsOf = (w: World) => w.grantsOf("app").flatMap((s) => s.Action);

@@ -3,12 +3,23 @@ import { AliyunEnvironment } from "./Environment.js";
 import type { Credentials } from "./AuthProvider.js";
 import {
   bindings as ossBindings,
+  bucketEventSourceProvider,
   bucketObjectProvider,
   bucketPolicyProvider,
   bucketProvider,
 } from "./OSS/index.js";
-import { vpcProvider, switchProvider, groupProvider } from "./VPC/index.js";
+import {
+  eipProvider,
+  groupProvider,
+  natGatewayProvider,
+  routeEntryProvider,
+  routeTableProvider,
+  snatEntryProvider,
+  switchProvider,
+  vpcProvider,
+} from "./VPC/index.js";
 import { postgresProvider } from "./RDS/index.js";
+import { instanceProvider } from "./KVStore/index.js";
 import {
   aliasProvider,
   asyncInvokeConfigProvider,
@@ -18,7 +29,13 @@ import {
   functionProvider,
   triggerProvider,
 } from "./FC/index.js";
-import { recordProvider, setProvider, adapterLayer } from "./DNS/index.js";
+import {
+  adapterLayer,
+  bindings as dnsBindings,
+  domainProvider as dnsDomainProvider,
+  recordProvider,
+  setProvider,
+} from "./DNS/index.js";
 import {
   accessKeyProvider,
   groupMembershipProvider,
@@ -55,16 +72,24 @@ export const resources = Layer.mergeAll(
   bucketProvider,
   bucketObjectProvider,
   bucketPolicyProvider,
+  bucketEventSourceProvider,
   vpcProvider,
   switchProvider,
   groupProvider,
+  eipProvider,
+  natGatewayProvider,
+  snatEntryProvider,
+  routeTableProvider,
+  routeEntryProvider,
   postgresProvider,
+  instanceProvider,
   functionProvider,
   triggerProvider,
   domainProvider,
   aliasProvider,
   asyncInvokeConfigProvider,
   concurrencyConfigProvider,
+  dnsDomainProvider,
   recordProvider,
   setProvider,
   adapterLayer,
@@ -91,6 +116,7 @@ export const resources = Layer.mergeAll(
   repositoryProvider,
   ossBindings,
   fcBindings,
+  dnsBindings,
   kmsBindings,
   mnsBindings,
   slsBindings,

@@ -27,6 +27,7 @@ import {
   OPERATIONS,
   operationOf,
   ossOperation,
+  parameterProblems,
   protocolProblems,
 } from "./lib/official.mjs";
 import {
@@ -52,7 +53,7 @@ const SENDERS = { rpc: 1, fc: 0, fcRaw: 0, mns: 0, sls: 0 };
 /** Services whose requests are more than a name and parameters. capture.mjs has scenarios for them. */
 const REST = new Set(["fc", "mns", "sls"]);
 /** Services with a working copy, so that a scenario can take each of their operations through it. */
-const EMULATED = new Set(["kms", "cas", "cr"]);
+const EMULATED = new Set(["alidns", "cas", "cr", "ecs", "kms", "kvstore", "vpc"]);
 /** Objects with a field of the same name that is not a method of the client. */
 const NOT_CLIENTS = new Set(["endpointHost", "version"]);
 const SIGNERS = new Set([
@@ -185,7 +186,12 @@ function requestProblems(request) {
   const problems = [];
   if (protocol !== "https:") problems.push(`${where} is sent over ${protocol}`);
   if (!isOss(headers)) {
-    problems.push(...protocolProblems(request, { region, account }));
+    const undocumented = protocolProblems(request, { region, account });
+    problems.push(...undocumented);
+    // Only a request for something real has parameters to compare, and so does no operation
+    // on its own.
+    if (!undocumented.length && from.startsWith("Aliyun."))
+      problems.push(...parameterProblems(request, region).map((p) => `${where}: ${p}`));
     const verify = headers["x-mns-version"]
       ? verifyMns
       : headers["x-log-apiversion"]
@@ -233,9 +239,14 @@ function written(request) {
   return `${operation} ${method} ${where}${path}${query && "?" + query}`;
 }
 const UUID = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g;
+/** How the name of a policy ends that Alchemy manages: with what it is for, in short. */
+const HASHES = /(?:-[0-9a-f]{8}){2}(?=&|$)/g;
 /** The same with its body, whose random IDs show as `{uuid}`. */
 function writtenOut(request) {
-  const body = Buffer.from(request.body).toString("utf8").replaceAll(UUID, "{uuid}");
+  const body = Buffer.from(request.body)
+    .toString("utf8")
+    .replaceAll(UUID, "{uuid}")
+    .replaceAll(HASHES, "{hashes}");
   return written(request) + (body && " " + body);
 }
 /** Every header that says what to do, in a fixed order. */

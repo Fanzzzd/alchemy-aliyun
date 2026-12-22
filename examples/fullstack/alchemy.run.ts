@@ -1,58 +1,88 @@
 import * as Alchemy from "alchemy";
 import * as Aliyun from "alchemy-aliyun";
-import { Config, Effect, Layer, Option } from "effect";
+import { Config, Effect, Layer } from "effect";
 
-export const schedules = [
-  ["hourly-sync", "0 0 * * * *"],
-  ["daily-cleanup", "0 15 2 * * *"],
-] as const;
-
+const app = "example-app";
 const region = "cn-hongkong";
-const runtime = (entry: string) => ({
-  command: ["/code/bin/node"],
-  args: [entry],
-  port: 9000,
-});
+const cidrBlock = "10.42.1.0/24";
 
 export default Alchemy.Stack(
-  "example-app",
+  app,
   {
     providers: Aliyun.providers(),
     state: Layer.unwrap(
       Effect.map(Alchemy.Stage, (stage) =>
         stage === "local" || stage === "dev"
           ? Alchemy.localState()
-          : Aliyun.state({
-              region,
-              prefix: "example-app",
-              autoBootstrap: true,
-            }),
+          : Aliyun.state({ region, prefix: app, autoBootstrap: true }),
       ),
     ),
+    // `example-app/<stage>/RDS_PASSWORD` in Secrets Manager is what `RDS_PASSWORD` is below.
+    secrets: [Aliyun.Secrets(({ stage }) => ({ prefix: `${app}/${stage}/`, region }))],
   },
   Effect.gen(function* () {
     const stage = yield* Alchemy.Stage;
-    const zone = yield* Config.String("ALIYUN_DNS_ZONE");
-    const domainName = stage === "prod" ? "app." + zone : stage + ".app." + zone;
+    const domain = yield* Config.String("DEPLOY_DOMAIN");
+    const domainName = stage === "prod" ? domain : `${stage}.${domain}`;
     const zoneId = yield* Config.String("ALIYUN_ZONE_ID").pipe(Config.withDefault("cn-hongkong-b"));
+    // Deploy `false` once before you destroy the stack.
+    const deletionProtection = yield* Config.Boolean("DELETION_PROTECTION").pipe(
+      Config.withDefault(true),
+    );
 
-    const vpc = yield* Aliyun.VPC.Vpc("Network", {
-      region,
-      cidrBlock: "10.42.0.0/16",
-    });
-    const subnet = yield* Aliyun.VPC.VSwitch("Private", {
+    // A private network for the databases and the functions.
+    const vpc = yield* Aliyun.VPC.Vpc("Network", { region, cidrBlock: "10.42.0.0/16" });
+    const vswitch = yield* Aliyun.VPC.VSwitch("Private", {
       region,
       vpcId: vpc.vpcId,
       zoneId,
-      cidrBlock: "10.42.1.0/24",
+      cidrBlock,
     });
     const group = yield* Aliyun.VPC.SecurityGroup("Group", {
       region,
       vpcId: vpc.vpcId,
       ingress: [],
     });
+    const inNetwork = { region, vpcId: vpc.vpcId, vSwitchId: vswitch.vSwitchId, zoneId };
 
-    const bucket = yield* Aliyun.OSS.Bucket("Uploads", {
+    const database = yield* Aliyun.RDS.ServerlessPostgres("Database", {
+      ...inNetwork,
+      engineVersion: "17.0",
+      minCapacity: 0.5,
+      maxCapacity: 2,
+      autoPause: true,
+      storageGb: 20,
+      database: "app_db",
+      username: "app_user",
+      password: yield* Config.Redacted("RDS_PASSWORD"),
+      securityIps: [cidrBlock],
+      ssl: { enabled: true, caType: "aliyun" },
+      deletionProtection,
+    });
+    const cache = yield* Aliyun.KVStore.Instance("Cache", {
+      ...inNetwork,
+      instanceClass: "redis.shard.small.2.ce",
+      password: yield* Config.Redacted("REDIS_PASSWORD"),
+      securityIps: [cidrBlock],
+      ssl: { enabled: true },
+      deletionProtection,
+    });
+
+    // The functions read these when they run, so no password is in their environment.
+    const databaseUrl = yield* Aliyun.KMS.Secret("DatabaseUrl", {
+      region,
+      secretData: database.connectionString,
+    });
+    const cacheUrl = yield* Aliyun.KMS.Secret("CacheUrl", {
+      region,
+      secretData: cache.connectionString,
+    });
+    const appToken = yield* Aliyun.KMS.Secret("AppToken", {
+      region,
+      secretData: yield* Config.Redacted("APP_TOKEN"),
+    });
+
+    const uploads = yield* Aliyun.OSS.Bucket("Uploads", {
       region,
       cors: [
         {
@@ -65,136 +95,140 @@ export default Alchemy.Stack(
       ],
     });
 
-    const db = yield* Aliyun.RDS.ServerlessPostgres("Database", {
+    const logs = yield* Aliyun.SLS.Project("Logs", { region });
+    const store = yield* Aliyun.SLS.Logstore("FunctionLogs", {
       region,
-      vpcId: vpc.vpcId,
-      vSwitchId: subnet.vSwitchId,
-      zoneId,
-      engineVersion: "17.0",
-      minCapacity: 0.5,
-      maxCapacity: 2,
-      autoPause: true,
-      storageGb: 20,
-      database: "app_db",
-      username: "app_user",
-      password: yield* Config.Redacted("RDS_PASSWORD"),
-      securityIps: ["10.42.1.0/24"],
-      ssl: { enabled: true, caType: "aliyun" },
-      deletionProtection: yield* Config.Boolean("RDS_DELETION_PROTECTION").pipe(
-        Config.withDefault(true),
-      ),
+      projectName: logs.projectName,
+      ttl: 30,
+    });
+    yield* Aliyun.SLS.Index("FunctionLogIndex", {
+      region,
+      projectName: store.projectName,
+      logstoreName: store.logstoreName,
+      line: {},
     });
 
     const shared = {
       region,
-      handler: "server.handler",
+      runtime: "nodejs22" as const,
       cpu: 1,
-      memorySize: 2048,
+      memorySize: 1024,
       diskSize: 512,
-      timeout: 300,
+      timeout: 60,
       internetAccess: true,
-      role: yield* Config.String("FC_ROLE_ARN"),
       code: {
         ossBucketName: yield* Config.String("FC_CODE_BUCKET"),
         ossObjectName: yield* Config.String("FC_CODE_KEY"),
         codeHash: yield* Config.String("FC_CODE_SHA256"),
-        crc64Checksum:
-          Option.getOrUndefined(yield* Config.option(Config.String("FC_CODE_CRC64")))?.trim() ||
-          undefined,
       },
       vpcConfig: {
         vpcId: vpc.vpcId,
-        vSwitchIds: [subnet.vSwitchId],
+        vSwitchIds: [vswitch.vSwitchId],
         securityGroupId: group.securityGroupId,
       },
-      environmentVariables: {
-        NODE_ENV: "production",
-        HOST: "0.0.0.0",
-        PORT: "9000",
-        DATABASE_URL: db.connectionString,
-        DATABASE_SSL: "true",
-        NODE_EXTRA_CA_CERTS: "/code/certs/aliyun-rds-ca.pem",
-        APP_URL: "https://" + domainName,
-        APP_SECRET: yield* Config.Redacted("APP_SECRET"),
-        CRON_SECRET: yield* Config.Redacted("CRON_SECRET"),
-        S3_BUCKET: bucket.bucketName,
-        S3_ENDPOINT: bucket.s3Endpoint,
-        S3_PUBLIC_ENDPOINT: bucket.publicEndpoint,
-        S3_REGION: region,
-        S3_ACCESS_KEY_ID: yield* Config.Redacted("OSS_ACCESS_KEY_ID"),
-        S3_SECRET_ACCESS_KEY: yield* Config.Redacted("OSS_ACCESS_KEY_SECRET"),
-      },
+      logConfig: { project: store.projectName, logstore: store.logstoreName },
     };
+    const bindings = Layer.mergeAll(Aliyun.OSS.bindings, Aliyun.KMS.bindings);
 
-    const web = yield* Aliyun.FC.Function("Web", {
-      ...shared,
-      runtime: "custom.debian12",
-      customRuntimeConfig: runtime("server.mjs"),
-      instanceConcurrency: 16,
-    });
+    // Each function gets a RAM role of its own, which may do what its bindings say and write
+    // its logs. The code in functions.ts uses the same bindings.
+    const web = yield* Aliyun.FC.Function(
+      "Web",
+      Effect.gen(function* () {
+        yield* Aliyun.OSS.PresignGetObject(uploads);
+        yield* Aliyun.OSS.PresignPutObject(uploads);
+        for (const secret of [databaseUrl, cacheUrl, appToken])
+          yield* Aliyun.KMS.GetSecretValue(secret);
+        return {
+          ...shared,
+          handler: "functions.web",
+          instanceConcurrency: 16,
+          environmentVariables: {
+            UPLOADS_BUCKET: uploads.bucketName,
+            DATABASE_URL_SECRET: databaseUrl.secretName,
+            CACHE_URL_SECRET: cacheUrl.secretName,
+            APP_TOKEN_SECRET: appToken.secretName,
+            // The root certificates of RDS and Tair, which are part of the code.
+            NODE_EXTRA_CA_CERTS: "/code/certs/aliyun-ca.pem",
+          },
+        };
+      }).pipe(Effect.provide(bindings)),
+    );
+    const inspect = yield* Aliyun.FC.Function(
+      "Inspect",
+      Effect.gen(function* () {
+        yield* Aliyun.OSS.GetObject(uploads);
+        return {
+          ...shared,
+          handler: "functions.inspect",
+          environmentVariables: { UPLOADS_BUCKET: uploads.bucketName },
+        };
+      }).pipe(Effect.provide(bindings)),
+    );
+    const cleanUp = yield* Aliyun.FC.Function(
+      "CleanUp",
+      Effect.gen(function* () {
+        yield* Aliyun.OSS.ListObjectsV2(uploads);
+        yield* Aliyun.OSS.DeleteObjects(uploads);
+        return {
+          ...shared,
+          handler: "functions.cleanUp",
+          environmentVariables: { UPLOADS_BUCKET: uploads.bucketName, KEEP_DAYS: "30" },
+        };
+      }).pipe(Effect.provide(bindings)),
+    );
+
+    // What calls them: a request, a new object and a schedule.
     yield* Aliyun.FC.Trigger("Http", {
       region,
       functionName: web.functionName,
       triggerType: "http",
       authType: "anonymous",
-      methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+      methods: ["GET", "POST"],
       disableURLInternet: true,
     });
-
-    const worker = yield* Aliyun.FC.Function("Timers", {
-      ...shared,
-      runtime: "custom.debian12",
-      customRuntimeConfig: runtime("timer.mjs"),
-      instanceConcurrency: 1,
-      environmentVariables: {
-        ...shared.environmentVariables,
-        CRON_JOBS_ENABLED: "true",
-      },
+    yield* Aliyun.OSS.BucketEventSource("NewUploads", {
+      bucket: uploads,
+      function: inspect,
+      events: ["oss:ObjectCreated:*"],
+      prefix: "uploads/",
     });
-    for (const [job, cronExpression] of schedules) {
-      yield* Aliyun.FC.Trigger(job, {
-        region,
-        functionName: worker.functionName,
-        triggerType: "timer",
-        cronExpression,
-        payload: "/api/cron/" + job,
-        enable: true,
-      });
-    }
-
-    // Create the DNS record before the FC custom domain so CNAME verification succeeds.
-    const dns = yield* Aliyun.DNS.Record("Dns", {
+    yield* Aliyun.FC.Trigger("Nightly", {
       region,
-      zone,
+      functionName: cleanUp.functionName,
+      triggerType: "timer",
+      cronExpression: "0 15 2 * * *",
+      enable: true,
+    });
+
+    // Function Compute takes a domain only when its CNAME is there.
+    const record = yield* Aliyun.DNS.Record("Dns", {
+      region,
       name: domainName,
       type: "CNAME",
       value: web.cnameTarget,
       ttl: 600,
     });
-    const domain = yield* Aliyun.FC.CustomDomain("Domain", {
+    const certificate = yield* Aliyun.CAS.Certificate("Certificate", {
+      certificate: yield* Config.String("TLS_CERTIFICATE"),
+      privateKey: yield* Config.Redacted("TLS_PRIVATE_KEY"),
+    });
+    const site = yield* Aliyun.FC.CustomDomain("Domain", {
       region,
-      domainName: dns.name,
+      domainName: record.name,
       protocol: "HTTP,HTTPS",
-      certConfig: {
-        certName: "app-" + stage,
-        certificate: yield* Config.String("FC_CERTIFICATE"),
-        privateKey: yield* Config.Redacted("FC_PRIVATE_KEY"),
-      },
+      certConfig: certificate,
       routeConfig: {
-        routes: [
-          {
-            path: "/*",
-            functionName: web.functionName,
-            qualifier: "LATEST",
-          },
-        ],
+        routes: [{ path: "/*", functionName: web.functionName, qualifier: "LATEST" }],
       },
     });
 
     return {
-      domainName: domain.domainName,
-      databaseHost: db.vpcHost,
-      uploadsBucket: bucket.bucketName,
+      domainName: site.domainName,
+      uploadsBucket: uploads.bucketName,
+      databaseHost: database.vpcHost,
+      cacheHost: cache.host,
+      logProject: logs.projectName,
     };
   }),
 );

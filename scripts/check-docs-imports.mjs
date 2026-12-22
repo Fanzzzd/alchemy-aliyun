@@ -1,5 +1,5 @@
 // Verifies that every import from `alchemy-aliyun` (or a subpath) shown in
-// README.md, CONTRIBUTING.md, and examples/ resolves against the built package
+// README.md, CONTRIBUTING.md, docs/, and examples/ resolves against the built package
 // exports and emitted declarations in dist/, and type-checks the `ts` blocks of
 // the Markdown files as separate modules.
 import { spawnSync } from "node:child_process";
@@ -83,6 +83,7 @@ function walkFiles(dir, files = []) {
 const docFiles = [
   resolve(repoRoot, "README.md"),
   resolve(repoRoot, "CONTRIBUTING.md"),
+  ...walkFiles(resolve(repoRoot, "docs")),
   ...walkFiles(resolve(repoRoot, "examples")),
 ].filter((file) => {
   try {

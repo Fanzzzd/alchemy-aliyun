@@ -8,6 +8,7 @@ import { Stage } from "alchemy/Stage";
 import { Context, Effect, Layer, Redacted, References } from "effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { z } from "zod";
+import { operationOf } from "./official.mjs";
 import { emulateServices } from "./services.mjs";
 import {
   ACCOUNT,
@@ -15,6 +16,7 @@ import {
   CALLS,
   idOf,
   KEY,
+  NETWORK,
   OBJECT_PATH,
   RECEIPT,
   RESOURCES,
@@ -75,12 +77,65 @@ function furnish(services, region) {
     post("audit-project." + logs, "/logstores", store("audit-bare")),
     post("audit-project." + logs, "/logstores/audit-store/index", { line: {} }),
   ];
+  for (const row of NETWORK) services.net.set(Object.values(row)[0], { ...row });
   for (const { status, body } of answers)
     if (status >= 300) throw new Error("The scenarios have nothing to work on: " + body);
   // Longer than the scenarios take on the slowest machine.
   const NextVisibleTime = Date.now() + 86_400_000;
   for (const ReceiptHandle of [RECEIPT, RECEIPT])
     services.queues.get("audit-queue").messages.push({ ReceiptHandle, NextVisibleTime });
+}
+/** As much of RAM as a role needs that a resource creates and deletes. */
+function emulateRoles() {
+  const roles = new Map(),
+    policies = new Map();
+  const roleOf = (name) => roles.get(name) ?? { Code: "EntityNotExist.Role" };
+  const policyOf = (name) => policies.get(name) ?? { Code: "EntityNotExist.Policy" };
+  const view = (role) => (role.Code ? role : { Role: { ...role, attached: undefined } });
+  return {
+    GetRole: ({ RoleName }) => view(roleOf(RoleName)),
+    CreateRole({ RoleName, ...rest }) {
+      const Arn = `acs:ram::${ACCOUNT}:role/${RoleName.toLowerCase()}`;
+      const row = { RoleId: "1", RoleName, Arn, MaxSessionDuration: "3600", ...rest };
+      roles.set(RoleName, { ...row, attached: new Set() });
+      return view(roles.get(RoleName));
+    },
+    DeleteRole: ({ RoleName }) => (roles.delete(RoleName), {}),
+    GetPolicy: ({ PolicyName }) => policyOf(PolicyName),
+    CreatePolicy({ PolicyName, PolicyDocument, Description }) {
+      const version = { VersionId: "v1", IsDefaultVersion: true, PolicyDocument };
+      const Policy = { PolicyName, PolicyType: "Custom", Description, DefaultVersion: "v1" };
+      policies.set(PolicyName, { Policy, DefaultPolicyVersion: version });
+      return { Policy };
+    },
+    ListPolicyVersions({ PolicyName }) {
+      const { DefaultPolicyVersion: version, Code } = policyOf(PolicyName);
+      return Code ? { Code } : { PolicyVersions: { PolicyVersion: [version] } };
+    },
+    DeletePolicy: ({ PolicyName }) => (policies.delete(PolicyName), {}),
+    AttachPolicyToRole: ({ RoleName, PolicyName }) => (
+      roleOf(RoleName).attached.add(PolicyName),
+      {}
+    ),
+    DetachPolicyFromRole: ({ RoleName, PolicyName }) => (
+      roleOf(RoleName).attached.delete(PolicyName),
+      {}
+    ),
+    ListPoliciesForRole({ RoleName }) {
+      const { attached, Code } = roleOf(RoleName);
+      if (Code) return { Code };
+      const Policy = [...attached].map((PolicyName) => ({ PolicyName, PolicyType: "Custom" }));
+      return { Policies: { Policy } };
+    },
+    ListEntitiesForPolicy({ PolicyName }) {
+      const Role = [...roles.values()].filter(({ attached }) => attached.has(PolicyName));
+      return { Roles: { Role: Role.map(({ RoleName }) => ({ RoleName })) } };
+    },
+    ListPolicies: () => ({
+      Policies: { Policy: [...policies.values()].map(({ Policy }) => Policy) },
+      IsTruncated: false,
+    }),
+  };
 }
 /** Just enough of Alibaba Cloud to take the providers through a resource's life. */
 function fakeCloud(region) {
@@ -94,12 +149,11 @@ function fakeCloud(region) {
   const missing = (method, Code) =>
     answer(method === "HEAD" ? null : JSON.stringify({ Code, Message: "missing" }), 404);
 
-  const rpc = (action, body) => {
-    // There are no roles and no policies here.
-    if (action === "ListPoliciesForRole" && textOf(body).includes("RoleName="))
-      return missing("POST", "EntityNotExist.Role");
-    if (action === "ListPolicies") return answer('{"Policies":{"Policy":[]},"IsTruncated":false}');
-    return answer(JSON.stringify(action === "GetCallerIdentity" ? { AccountId: ACCOUNT } : {}));
+  const ram = emulateRoles();
+  const rpc = (action, form) => {
+    if (action === "GetCallerIdentity") return answer(JSON.stringify({ AccountId: ACCOUNT }));
+    const { Code, ...data } = form && Object.hasOwn(ram, action) ? ram[action](form) : {};
+    return Code ? missing("POST", Code) : answer(JSON.stringify(data));
   };
   const fc = ({ method, path, body }) => {
     const sent = body.length && !path.endsWith("/invocations") ? JSON.parse(textOf(body)) : {};
@@ -155,17 +209,12 @@ function fakeCloud(region) {
     if (headers["x-log-apiversion"]) return given(services.sls(request));
     const action = headers["x-acs-action"];
     if (!action) return oss(request);
-    const [service] = host.split(".");
+    if (host.includes(".fc.")) return fc(request);
     // An operation on its own has the parameters of no real one.
-    if (services.has(service) && from.startsWith("Aliyun."))
-      return given(
-        services.rpc(
-          service,
-          action,
-          Object.fromEntries(new URLSearchParams(textOf(request.body))),
-        ),
-      );
-    return host.includes(".fc.") ? fc(request) : rpc(action, request.body);
+    if (!from.startsWith("Aliyun.")) return rpc(action);
+    const form = Object.fromEntries(new URLSearchParams(textOf(request.body)));
+    const { service } = operationOf(request, region);
+    return services.has(service) ? given(services.rpc(service, action, form)) : rpc(action, form);
   };
 }
 
@@ -322,7 +371,11 @@ export async function captureRequests(root, calls) {
           }),
         );
       for (const id of registry.keys())
-        if (/^Aliyun\.(?:FC|OSS|KMS|MNS|SLS|CAS|CR)\./.test(id) && !RESOURCES[id] && !CALLS[id])
+        if (
+          /^Aliyun\.(?:FC|OSS|KMS|MNS|SLS|CAS|CR|VPC|KVStore|DNS)\./.test(id) &&
+          !RESOURCES[id] &&
+          !CALLS[id]
+        )
           problems.push(`scripts/lib/scenarios.mjs has no scenario for ${id}`);
     });
     try {

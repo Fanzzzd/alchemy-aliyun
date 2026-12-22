@@ -12,6 +12,7 @@ export * as OSS from "./OSS/index.js";
 export * as VPC from "./VPC/index.js";
 export * as RAM from "./RAM/index.js";
 export * as RDS from "./RDS/index.js";
+export * as KVStore from "./KVStore/index.js";
 export * as FC from "./FC/index.js";
 export * as DNS from "./DNS/index.js";
 export * as KMS from "./KMS/index.js";

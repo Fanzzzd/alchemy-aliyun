@@ -48,6 +48,10 @@ type Attributes = Required<Omit<BucketProps, "forceDestroy" | "encryption">> & {
   internalEndpoint: string;
   s3Endpoint: string;
 };
+/**
+ * A bucket of Object Storage Service. It is private, encrypted, and refuses public access
+ * unless its props say otherwise.
+ */
 export type Bucket = Resource<"Aliyun.OSS.Bucket", BucketProps, Attributes>;
 export const Bucket = Resource<Bucket>("Aliyun.OSS.Bucket");
 const info = z.object({

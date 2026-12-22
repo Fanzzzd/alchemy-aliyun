@@ -1,7 +1,7 @@
 {
   "name": "alchemy-aliyun",
   "version": "0.1.0",
-  "description": "Alibaba Cloud (Aliyun) provider for Alchemy v2 and Effect v4: OSS, RAM, VPC, RDS Serverless PostgreSQL, Function Compute 3.0, AliDNS, KMS, Message Service, Log Service, certificates and Container Registry, least-privilege runtime bindings, and encrypted OSS state.",
+  "description": "Alibaba Cloud (Aliyun) provider for Alchemy v2 and Effect v4: OSS, RAM, VPC and NAT gateways, RDS Serverless PostgreSQL, Tair (Redis), Function Compute 3.0, AliDNS, KMS, Message Service, Log Service, certificates and Container Registry, least-privilege runtime bindings, and encrypted OSS state.",
   "type": "module",
   "license": "MIT",
   "author": "Fanzzzd (https://github.com/Fanzzzd)",
@@ -24,6 +24,9 @@
     "sls",
     "container-registry",
     "vpc",
+    "nat-gateway",
+    "redis",
+    "tair",
     "least-privilege"
   ],
   "repository": {
@@ -88,6 +91,10 @@
       "types": "./dist/RDS/index.d.ts",
       "import": "./dist/RDS/index.js"
     },
+    "./KVStore": {
+      "types": "./dist/KVStore/index.d.ts",
+      "import": "./dist/KVStore/index.js"
+    },
     "./KMS": {
       "types": "./dist/KMS/index.d.ts",
       "import": "./dist/KMS/index.js"
@@ -127,7 +134,8 @@
     "format": "oxfmt src test examples scripts",
     "format:check": "oxfmt --check src test examples scripts",
     "lint:package": "pnpm run build && publint --strict && attw --pack --profile esm-only",
-    "check:docs": "pnpm run build && node scripts/check-docs-imports.mjs",
+    "check:docs": "pnpm run build && node scripts/services-doc.mjs --check && node scripts/check-docs-imports.mjs",
+    "docs:services": "pnpm run build && node scripts/services-doc.mjs",
     "test:tarball": "pnpm run build && node scripts/test-tarball-consumer.mjs",
     "audit:services": "pnpm run build && node scripts/audit-services.mjs",
     "audit:protocol": "pnpm run build && node scripts/audit-protocol.mjs",

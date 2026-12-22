@@ -82,12 +82,14 @@ export const mnsArn = regional("mns");
 export const slsArn = regional("log");
 /** ApsaraDB RDS, e.g. `dbinstance/<id>`. */
 export const rdsArn = regional("rds");
+/** Tair, the Redis-compatible KVStore, e.g. `instance/<id>`. Its service code is `kvstore`. */
+export const kvstoreArn = regional("kvstore");
 /** Container Registry, e.g. `repository/<instance>/<namespace>/<name>`. */
 export const crArn = regional("cr");
 /** Alibaba Cloud DNS, e.g. `domain/<name>`. AliDNS has no region. */
 export const alidnsArn = (accountId: string, resource: string) =>
   acsArn({ service: "alidns", accountId, resource });
-/** Virtual Private Cloud, e.g. `vpc/<id>` or `vswitch/<id>`. */
+/** Virtual Private Cloud, e.g. `vpc/<id>`, `eip/<id>` or `natgateway/<id>`. */
 export const vpcArn = regional("vpc");
 /** Elastic Compute Service, e.g. `securitygroup/<id>`. */
 export const ecsArn = regional("ecs");

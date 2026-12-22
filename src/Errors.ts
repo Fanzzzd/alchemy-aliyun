@@ -89,14 +89,15 @@ const transient = (d: Details, idempotent = false) => {
 };
 /** Codes for something that is not there, or already is, whatever their status. */
 const NOT_FOUND =
-    /(?:^|\.)NotFound$|^EntityNotExist\b|^(?:Project|LogStore|IndexConfig)NotExist$|_NOT_EXIST$|^DomainRecordNotBelongToUser$/i,
+    /(?:^|\.)No(?:tFound|Exist)$|^EntityNotExist\b|^(?:Project|LogStore|IndexConfig)NotExist$|_NOT_EXIST$|^DomainNotFound$|^(?:DomainRecordNotBelongTo|IncorrectDomain)User$/i,
   CONFLICT =
-    /^(?:EntityAlreadyExists|DeleteConflict)\b|^(?:Project|LogStore|Index)AlreadyExists?$|(?<!_NOT)_EXIST$/i;
+    /^(?:EntityAlreadyExists|DeleteConflict)\b|^(?:Project|LogStore|Index)AlreadyExists?$|(?<!_NOT)_EXIST$|^InvalidDomainName\.Duplicate$|^(?:Aliyun)?DomainAddedByOthers$|^DomainRecordDuplicate$/i;
 export function apiError(details: Details) {
   const d: Details = refuses(details.status) ? details : { ...details, uncertain: true };
   if (isThrottled(d)) return new AliyunThrottledError(d);
-  // An unknown access key also answers 404. It says nothing about the resource.
-  if (/^InvalidAccessKeyId\b/.test(d.code)) return new AliyunApiError(d);
+  // An unknown access key or region also answers 404. It says nothing about the resource.
+  if (/^InvalidAccessKeyId\b|^InvalidRegionId\b|\bRegionNotFound$/.test(d.code))
+    return new AliyunApiError(d);
   if (d.status === 404 || NOT_FOUND.test(d.code)) return new AliyunNotFoundError(d);
   if ([409, 412].includes(d.status) || CONFLICT.test(d.code)) return new AliyunConflictError(d);
   return new AliyunApiError(d);

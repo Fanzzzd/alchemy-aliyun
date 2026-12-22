@@ -464,6 +464,89 @@ const mutations: Record<
       ],
     ],
     [
+      "bindings on every domain of an account",
+      [
+        {
+          path: "src/DNS/api.ts",
+          from: '"domain/" + name)',
+          to: '"domain/*")',
+        },
+      ],
+      [
+        'Aliyun.DNS.DescribeDomainRecords asks for alidns:DescribeDomainRecords on "acs:alidns::9876543210:domain/*"',
+        'Aliyun.DNS.AddDomainRecord asks for alidns:AddDomainRecord on "acs:alidns::1234567890:domain/*" for a target with its resource name',
+      ],
+    ],
+    [
+      "a domain in any account",
+      [
+        {
+          path: "src/DNS/api.ts",
+          from: "Output.map(deployAccount, arnIn)",
+          to: 'arnIn("*")',
+        },
+      ],
+      [
+        'Aliyun.DNS.DescribeDomainRecords asks for alidns:DescribeDomainRecords on "acs:alidns::*:domain/audit-target.example"',
+        'Aliyun.DNS.AddDomainRecord asks for alidns:AddDomainRecord on "acs:alidns::*:domain/audit-target.example"',
+      ],
+    ],
+    [
+      "a domain in another account than it says",
+      [
+        {
+          path: "src/DNS/api.ts",
+          from: "accountId === undefined ? Output.map(deployAccount, arnIn) : arnIn(accountId)",
+          to: "Output.map(deployAccount, arnIn)",
+        },
+      ],
+      [
+        'Aliyun.DNS.AddDomainRecord asks for alidns:AddDomainRecord on "acs:alidns::9876543210:domain/audit-target.example" for a target with its resource name',
+      ],
+    ],
+    [
+      "a domain by a name that is a wildcard",
+      [
+        {
+          path: "src/DNS/api.ts",
+          from: '!z.hostname().safeParse(name).success || !name.includes(".") || name.endsWith(".")',
+          to: "name.length > 253",
+        },
+      ],
+      ["DescribeDomainRecords", "AddDomainRecord"].flatMap((name) => [
+        `Aliyun.DNS.${name} takes {"domainName":"*"} and asks for ["acs:alidns::9876543210:domain/*"]`,
+        `Aliyun.DNS.${name} takes {"domainName":"*.example"} and asks for ["acs:alidns::9876543210:domain/*.example"]`,
+        `Aliyun.DNS.${name} takes {"domainName":""} and asks for ["acs:alidns::9876543210:domain/"]`,
+      ]),
+    ],
+    [
+      "a domain by an arn that nobody checked",
+      [
+        {
+          path: "src/DNS/api.ts",
+          from: "const { name, accountId } = parseReference(domain);\n",
+          to: "if (domain.arn) return domain.arn;\n  const { name, accountId } = parseReference(domain);\n",
+        },
+      ],
+      ["*", "acs:alidns::1234567890:domain/*", "acs:alidns::*:domain/audit-target.example"].map(
+        (arn) =>
+          `Aliyun.DNS.AddDomainRecord takes {"domainName":"audit-target.example","arn":"${arn}"} and asks for ["${arn}"]`,
+      ),
+    ],
+    [
+      "a binding that may also delete what it adds",
+      [
+        {
+          path: "src/DNS/AddDomainRecordHttp.ts",
+          from: 'Action: ["alidns:AddDomainRecord"]',
+          to: 'Action: ["alidns:AddDomainRecord", "alidns:DeleteDomainRecord"]',
+        },
+      ],
+      [
+        "Aliyun.DNS.AddDomainRecord asks for alidns:DeleteDomainRecord, which its requests do not need",
+      ],
+    ],
+    [
       "a binding that is not among the layers of its service",
       [{ path: "src/MNS/index.ts", from: 'export * from "./DeleteMessageHttp.js";\n', to: "" }],
       ["src/MNS/index.ts does not export DeleteMessageHttp"],
@@ -508,6 +591,29 @@ export const Hidden = declare<Resource<"Aliyun.FC.Hidden", {}, {}>>("Aliyun.FC.H
       [{ path: "src/Providers.ts", from: "\n  userGroupProvider,", to: "" }],
       ["src/Providers.ts does not register Aliyun.RAM.Group"],
     ],
+    ...(
+      [
+        ["  groupProvider,\n", "eipProvider", "VPC.Eip"],
+        ["  bucketPolicyProvider,\n", "bucketEventSourceProvider", "OSS.BucketEventSource"],
+        ["", "dnsDomainProvider", "DNS.Domain"],
+        ["  postgresProvider,\n", "instanceProvider", "KVStore.Instance"],
+      ] as const
+    ).map(([before, layer, name]): (typeof mutations)["audit-services"][number] => [
+      `${name} without its registration`,
+      [{ path: "src/Providers.ts", from: `${before}  ${layer},\n`, to: before }],
+      [`src/Providers.ts does not register Aliyun.${name}`],
+    ]),
+    [
+      "a cache whose tests are all skipped",
+      [
+        {
+          path: "test/kvstore.test.ts",
+          from: 'describe("KVStore.Instance"',
+          to: 'describe.skip("KVStore.Instance"',
+        },
+      ],
+      ["test/ has no active test with an expect that uses KVStore.Instance"],
+    ],
     [
       "a resource whose only tests are skipped",
       [
@@ -542,6 +648,8 @@ export const Hidden = declare<Resource<"Aliyun.FC.Hidden", {}, {}>>("Aliyun.FC.H
         ["kms", "2016-01-20", "DescribeKey"],
         ["cas", "2020-04-07", "UploadUserCertificate"],
         ["cr", "2018-12-01", "CreateNamespace"],
+        ["kvstore", "2015-01-01", "CreateInstance"],
+        ["alidns", "2015-01-09", "AddDomain"],
       ] as const
     ).map(([service, version, action]): (typeof mutations)["audit-protocol"][number] => [
       `the version "1999-01-01" for ${service} alone`,
@@ -866,6 +974,111 @@ export const Hidden = declare<Resource<"Aliyun.FC.Hidden", {}, {}>>("Aliyun.FC.H
       ],
       [
         /Aliyun\.SLS\.Project in cn-hongkong sends DeleteProject DELETE \S+\?forceDelete=true, which is none of its operations/,
+      ],
+    ],
+    [
+      "a gateway that is always deleted by force",
+      [
+        {
+          path: "src/VPC/NatGateway.ts",
+          from: "Force: force ? true : undefined,",
+          to: "Force: true,",
+        },
+      ],
+      [
+        /Aliyun\.VPC\.NatGateway in cn-hongkong sends DeleteNatGateway .*Force=true\S*, which is none of its operations/,
+      ],
+    ],
+    [
+      "a cache that is resized by force without being told to",
+      [
+        {
+          path: "src/KVStore/Instance.ts",
+          from: "ForceUpgrade: news.forceUpgrade === true,",
+          to: "ForceUpgrade: news.forceUpgrade !== false,",
+        },
+      ],
+      [
+        /Aliyun\.KVStore\.Instance in cn-hongkong sends ModifyInstanceSpec .*ForceUpgrade=true\S*, which is none of its operations/,
+      ],
+    ],
+    [
+      "a cache with a public network",
+      [
+        {
+          path: "src/KVStore/Instance.ts",
+          from: 'NetworkType: "VPC",',
+          to: 'NetworkType: "CLASSIC",',
+        },
+      ],
+      [/InvalidNetworkType\.Format/],
+    ],
+    [
+      "a domain that goes with its records without being told to",
+      [
+        {
+          path: "src/DNS/Domain.ts",
+          from: "if (olds.forceDestroy !== true) {",
+          to: "if (olds.forceDestroy === false) {",
+        },
+      ],
+      [/Aliyun\.DNS\.Domain in cn-hongkong does not send DescribeDomainRecords /],
+    ],
+    [
+      "an event source whose role may do everything",
+      [
+        {
+          path: "src/OSS/BucketEventSource.ts",
+          from: 'Action: ["fc:InvokeFunction"]',
+          to: 'Action: ["fc:*"]',
+        },
+      ],
+      [/Aliyun\.OSS\.BucketEventSource in cn-hongkong does not send CreatePolicy /],
+    ],
+    [
+      "an event source whose role another service may take on",
+      [
+        {
+          path: "src/OSS/BucketEventSource.ts",
+          from: 'service: "oss.aliyuncs.com",',
+          to: 'service: "mns.aliyuncs.com",',
+        },
+      ],
+      [/Aliyun\.OSS\.BucketEventSource in cn-hongkong does not send CreateRole /],
+    ],
+    [
+      "a parameter that nobody documented",
+      [
+        {
+          path: "src/VPC/SnatEntry.ts",
+          from: "SnatEntryName: name,",
+          to: "EntryName: name,",
+        },
+      ],
+      ["CreateSnatEntry sends EntryName, which is not documented"],
+    ],
+    [
+      "a request without a parameter that it needs",
+      [
+        {
+          path: "src/VPC/SnatEntry.ts",
+          from: "{ ...deletion(c, instanceId), SnatTableId: snatTableId, SnatEntryId: snatEntryId }",
+          to: "{ ...deletion(c, instanceId), SnatEntryId: snatEntryId }",
+        },
+      ],
+      ["DeleteSnatEntry does not send SnatTableId"],
+    ],
+    [
+      "the central host for a cache of another region",
+      [
+        {
+          path: "src/Region.ts",
+          from: "/^cn-hangzhou(?:-finance)?$/.test(r)",
+          to: "/^cn-/.test(r)",
+        },
+      ],
+      [
+        "src/Region.ts: kvstore is r-kvstore.aliyuncs.com, documented as r-kvstore.cn-hongkong.aliyuncs.com",
       ],
     ],
     [

@@ -2,18 +2,17 @@ import { Resource } from "alchemy/Resource";
 import { Unowned } from "alchemy/AdoptPolicy";
 import { Effect } from "effect";
 import { z } from "zod";
-import { physical, provider, optional, replacement } from "../Lifecycle.js";
-import { invalid, poll } from "../Errors.js";
+import { approved, ifItFits, physical, provider, optional, replacement } from "../Lifecycle.js";
+import { invalid } from "../Errors.js";
 import type { Client } from "../Protocol/client.js";
-import type { AliyunRegion } from "../Region.js";
-import { sha256 } from "../Protocol/common.js";
+import { deletion, destroy, getSwitch, ready, type Base } from "./api.js";
 
-interface Base {
-  region?: AliyunRegion;
-  name?: string;
-  description?: string;
-  adoptId?: string;
-}
+export * from "./Eip.js";
+export * from "./NatGateway.js";
+export * from "./SnatEntry.js";
+export * from "./RouteTable.js";
+export * from "./RouteEntry.js";
+
 export interface VpcProps extends Base {
   cidrBlock: string;
 }
@@ -37,12 +36,17 @@ type Network<P> = Omit<P, "adoptId"> & {
   name: string;
   status: string;
 };
+/** A virtual private cloud, the network of everything else here. */
 export type Vpc = Resource<"Aliyun.VPC.Vpc", VpcProps, Network<VpcProps> & { vpcId: string }>;
+/** A range of addresses of a VPC in one zone. */
 export type VSwitch = Resource<
   "Aliyun.VPC.VSwitch",
   VSwitchProps,
   Network<VSwitchProps> & { vSwitchId: string }
 >;
+/**
+ * A security group of a VPC. Inbound IPv4 rules that `ingress` does not list are taken off.
+ */
 export type SecurityGroup = Resource<
   "Aliyun.VPC.SecurityGroup",
   SecurityGroupProps,
@@ -52,23 +56,15 @@ export const Vpc = Resource<Vpc>("Aliyun.VPC.Vpc");
 export const VSwitch = Resource<VSwitch>("Aliyun.VPC.VSwitch");
 export const SecurityGroup = Resource<SecurityGroup>("Aliyun.VPC.SecurityGroup");
 
-const base = {
-  VpcId: z.string(),
-  Description: z.string().optional(),
-  Status: z.string(),
-  CidrBlock: z.string(),
-};
 const vpcs = z.object({
-  Vpcs: z.object({ Vpc: z.array(z.object({ ...base, VpcName: z.string() })) }),
-});
-const switches = z.object({
-  VSwitches: z.object({
-    VSwitch: z.array(
+  Vpcs: z.object({
+    Vpc: z.array(
       z.object({
-        ...base,
-        VSwitchName: z.string(),
-        VSwitchId: z.string(),
-        ZoneId: z.string(),
+        VpcId: z.string(),
+        Description: z.string().optional(),
+        Status: z.string(),
+        CidrBlock: z.string(),
+        VpcName: z.string(),
       }),
     ),
   }),
@@ -106,26 +102,6 @@ const getVpc = Effect.fn(function* (c: Client, id: string) {
     return {
       vpcId: id,
       name: v.VpcName,
-      region: c.region,
-      status: v.Status,
-      cidrBlock: v.CidrBlock,
-      description: v.Description,
-    };
-});
-const getSwitch = Effect.fn(function* (c: Client, id: string) {
-  const r = yield* c.rpc(
-    "vpc",
-    "DescribeVSwitches",
-    { RegionId: c.region, VSwitchId: id },
-    switches,
-  );
-  const v = r.VSwitches.VSwitch.find((item) => item.VSwitchId === id);
-  if (v)
-    return {
-      vSwitchId: id,
-      vpcId: v.VpcId,
-      zoneId: v.ZoneId,
-      name: v.VSwitchName,
       region: c.region,
       status: v.Status,
       cidrBlock: v.CidrBlock,
@@ -176,38 +152,42 @@ const getGroup = Effect.fn(function* (c: Client, id: string) {
     ingress,
   };
 });
-const ready = <A extends { status: string }, E>(read: Effect.Effect<A | undefined, E>) =>
-  poll("Network provisioning", optional(read), (v) => v?.status === "Available").pipe(
-    Effect.flatMap((v) =>
-      v ? Effect.succeed(v) : Effect.fail(invalid("Missing network resource")),
-    ),
-  );
-/** What every deletion says. Repeating one is safe while the token is the same. */
-const deletion = (c: Client, instanceId: string) => ({
-  RegionId: c.region,
-  ClientToken: sha256("delete" + instanceId),
+/** What each of the three takes over, if it is to take over something. */
+const adoptableVpc = Effect.fn(function* (c: Client, { adoptId, cidrBlock }: VpcProps) {
+  if (!adoptId) return;
+  const value = yield* optional(getVpc(c, adoptId));
+  return value?.cidrBlock === cidrBlock
+    ? value
+    : yield* invalid("Adopted VPC must exist with the requested CIDR");
 });
-/** Delete a network resource, and wait until it is gone. */
-const destroy = <A, E1, E2>(
-  remove: Effect.Effect<unknown, E1>,
-  read: Effect.Effect<A | undefined, E2>,
-) =>
-  optional(remove).pipe(
-    Effect.andThen(poll("Network deletion", optional(read), (v) => !v)),
-    Effect.asVoid,
-  );
+const adoptableSwitch = Effect.fn(function* (c: Client, props: VSwitchProps) {
+  if (!props.adoptId) return;
+  const value = yield* optional(getSwitch(c, props.adoptId));
+  return value?.vpcId === props.vpcId &&
+    value.cidrBlock === props.cidrBlock &&
+    value.zoneId === props.zoneId
+    ? value
+    : yield* invalid("Adopted switch does not match VPC, CIDR and zone");
+});
+const adoptableGroup = Effect.fn(function* (c: Client, { adoptId, vpcId }: SecurityGroupProps) {
+  if (!adoptId) return;
+  const value = yield* optional(getGroup(c, adoptId));
+  return value?.vpcId === vpcId
+    ? value
+    : yield* invalid("Adopted security group must belong to requested VPC");
+});
 export const vpcProvider = provider(Vpc, (client) => ({
   stables: ["vpcId", "region", "cidrBlock"],
   diff: ({ olds, news, output }) =>
     replacement({ client, olds, news, output }, ["cidrBlock", "adoptId"]),
   read: ({ olds, output }) =>
     Effect.gen(function* () {
-      const id = output?.vpcId ?? olds.adoptId;
-      if (!id) return;
-      const value = yield* optional(getVpc(yield* client(output?.region ?? olds.region), id));
-      if (!output && (!value || value.cidrBlock !== olds.cidrBlock))
-        return yield* invalid("Adopted VPC must exist with the requested CIDR");
-      return value && !output ? Unowned(value) : value;
+      // A plan for something new works without credentials.
+      if (!output && !olds.adoptId) return;
+      const c = yield* client(output?.region ?? olds.region);
+      if (output) return yield* optional(getVpc(c, output.vpcId));
+      const found = yield* ifItFits(adoptableVpc(c, olds));
+      return found && Unowned(found);
     }),
   reconcile: ({ news, id, instanceId, output }) =>
     Effect.gen(function* () {
@@ -217,15 +197,17 @@ export const vpcProvider = provider(Vpc, (client) => ({
         VpcName: yield* physical(id, instanceId, news.name),
         Description: news.description ?? "",
       };
+      const known = output ?? (yield* adoptableVpc(c, news));
+      if (!output) yield* approved("VPC", instanceId, "vpcId", known?.vpcId);
       const key =
-        output?.vpcId ??
+        known?.vpcId ??
         (yield* c.rpc(
           "vpc",
           "CreateVpc",
           { ...fields, CidrBlock: news.cidrBlock, ClientToken: instanceId },
           z.object({ VpcId: z.string() }),
         )).VpcId;
-      if (output) yield* c.rpc("vpc", "ModifyVpcAttribute", { ...fields, VpcId: key }, z.unknown());
+      if (known) yield* c.rpc("vpc", "ModifyVpcAttribute", { ...fields, VpcId: key }, z.unknown());
       return yield* ready(getVpc(c, key));
     }),
   delete: ({ output, instanceId }) =>
@@ -249,18 +231,12 @@ export const switchProvider = provider(VSwitch, (client) => ({
     replacement({ client, olds, news, output }, ["vpcId", "zoneId", "cidrBlock", "adoptId"]),
   read: ({ olds, output }) =>
     Effect.gen(function* () {
-      const id = output?.vSwitchId ?? olds.adoptId;
-      if (!id) return;
-      const value = yield* optional(getSwitch(yield* client(output?.region ?? olds.region), id));
-      if (
-        !output &&
-        (!value ||
-          value.vpcId !== olds.vpcId ||
-          value.cidrBlock !== olds.cidrBlock ||
-          value.zoneId !== olds.zoneId)
-      )
-        return yield* invalid("Adopted switch does not match VPC, CIDR and zone");
-      return value && !output ? Unowned(value) : value;
+      // A plan for something new works without credentials.
+      if (!output && !olds.adoptId) return;
+      const c = yield* client(output?.region ?? olds.region);
+      if (output) return yield* optional(getSwitch(c, output.vSwitchId));
+      const found = yield* ifItFits(adoptableSwitch(c, olds));
+      return found && Unowned(found);
     }),
   reconcile: ({ news, id, instanceId, output }) =>
     Effect.gen(function* () {
@@ -270,8 +246,10 @@ export const switchProvider = provider(VSwitch, (client) => ({
         VSwitchName: yield* physical(id, instanceId, news.name),
         Description: news.description ?? "",
       };
+      const known = output ?? (yield* adoptableSwitch(c, news));
+      if (!output) yield* approved("switch", instanceId, "vSwitchId", known?.vSwitchId);
       const key =
-        output?.vSwitchId ??
+        known?.vSwitchId ??
         (yield* c.rpc(
           "vpc",
           "CreateVSwitch",
@@ -284,18 +262,18 @@ export const switchProvider = provider(VSwitch, (client) => ({
           },
           z.object({ VSwitchId: z.string() }),
         )).VSwitchId;
-      if (output)
+      if (known)
         yield* c.rpc("vpc", "ModifyVSwitchAttribute", { ...fields, VSwitchId: key }, z.unknown());
       return yield* ready(getSwitch(c, key));
     }),
-  delete: ({ output, instanceId }) =>
+  delete: ({ output }) =>
     client(output.region).pipe(
       Effect.flatMap((c) =>
         destroy(
           c.rpc(
             "vpc",
             "DeleteVSwitch",
-            { ...deletion(c, instanceId), VSwitchId: output.vSwitchId },
+            { RegionId: c.region, VSwitchId: output.vSwitchId },
             z.unknown(),
           ),
           getSwitch(c, output.vSwitchId),
@@ -318,12 +296,12 @@ export const groupProvider = provider(SecurityGroup, (client) => ({
     replacement({ client, olds, news, output }, ["vpcId", "adoptId"]),
   read: ({ olds, output }) =>
     Effect.gen(function* () {
-      const id = output?.securityGroupId ?? olds.adoptId;
-      if (!id) return;
-      const value = yield* optional(getGroup(yield* client(output?.region ?? olds.region), id));
-      if (!output && value?.vpcId !== olds.vpcId)
-        return yield* invalid("Adopted security group must belong to requested VPC");
-      return value && !output ? Unowned(value) : value;
+      // A plan for something new works without credentials.
+      if (!output && !olds.adoptId) return;
+      const c = yield* client(output?.region ?? olds.region);
+      if (output) return yield* optional(getGroup(c, output.securityGroupId));
+      const found = yield* ifItFits(adoptableGroup(c, olds));
+      return found && Unowned(found);
     }),
   reconcile: ({ news, id, instanceId, output }) =>
     Effect.gen(function* () {
@@ -333,15 +311,18 @@ export const groupProvider = provider(SecurityGroup, (client) => ({
         SecurityGroupName: yield* physical(id, instanceId, news.name),
         Description: news.description ?? "",
       };
+      const known = output ?? (yield* adoptableGroup(c, news));
+      if (!output)
+        yield* approved("security group", instanceId, "securityGroupId", known?.securityGroupId);
       const key =
-        output?.securityGroupId ??
+        known?.securityGroupId ??
         (yield* c.rpc(
           "ecs",
           "CreateSecurityGroup",
           { ...values, VpcId: news.vpcId, ClientToken: instanceId },
           z.object({ SecurityGroupId: z.string() }),
         )).SecurityGroupId;
-      if (output)
+      if (known)
         yield* c.rpc(
           "ecs",
           "ModifySecurityGroupAttribute",

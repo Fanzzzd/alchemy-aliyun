@@ -41,6 +41,10 @@ type Attributes = Omit<z.infer<typeof schema>, "certConfig"> & {
   region: string;
   certName?: string;
 };
+/**
+ * A domain of your own in front of functions, with its routes and its certificate. Function
+ * Compute checks that a CNAME of the domain already leads to `cnameTarget`.
+ */
 export type CustomDomain = Resource<"Aliyun.FC.CustomDomain", CustomDomainProps, Attributes>;
 export const CustomDomain = Resource<CustomDomain>("Aliyun.FC.CustomDomain");
 const path = "/custom-domains";

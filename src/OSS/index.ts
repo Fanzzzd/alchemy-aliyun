@@ -1,6 +1,7 @@
 export * from "./Bucket.js";
 export * from "./BucketObject.js";
 export * from "./BucketPolicy.js";
+export * from "./BucketEventSource.js";
 export * from "./GetObject.js";
 export * from "./GetObjectHttp.js";
 export * from "./HeadObject.js";

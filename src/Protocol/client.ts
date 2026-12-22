@@ -18,6 +18,7 @@ import { decode, parseXml, listObjects, deleted, deleteObjects } from "./xml.js"
 const version = {
   sts: "2015-04-01",
   rds: "2014-08-15",
+  kvstore: "2015-01-01",
   vpc: "2016-04-28",
   ecs: "2014-05-26",
   alidns: "2015-01-09",
@@ -272,7 +273,9 @@ export function makeClient(http: Http.HttpClient, c: Credentials, region: string
           method !== "POST" ||
           (form !== undefined &&
             /^(?:Describe|Get|List)|^(?:Encrypt|Decrypt|GenerateDataKey)$/.test(action)) ||
-          Boolean(form?.ClientToken || query?.ClientToken),
+          Boolean(form?.ClientToken || query?.ClientToken) ||
+          // KVStore calls the token of a new instance by another name.
+          (service === "kvstore" && action === "CreateInstance" && Boolean(form?.Token)),
         seconds: raw?.seconds,
         refusal: service === "cr" ? refusedByRegistry : undefined,
       },
