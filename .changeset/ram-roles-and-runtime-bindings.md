@@ -10,5 +10,5 @@ Add RAM resources, least-privilege runtime bindings and presigned OSS URLs.
 - `OSS.BucketObject` and `OSS.BucketPolicy`.
 - Deployments wait for new RAM roles and policies to propagate. `PropagationRetry` sets how long.
 - `presignOss4Url`, `Arn` helpers and `Alchemist.stateLifecycle`. `teardown` deletes only a state bucket that carries the record `bootstrap` leaves, unless `force` is `true`.
-- An error says `uncertain: true` when Alibaba Cloud refused a repeated request after an attempt without a clear answer, so the change may have been made. An unreadable answer to an RPC or Function Compute request is now an `AliyunApiError` with the code `MalformedResponse`.
+- An error says `uncertain: true` when a request, or an earlier attempt of it, got no clear answer, so the change may have been made. An unreadable answer to an RPC or Function Compute request is now an `AliyunApiError` with the code `MalformedResponse`.
 - New subpaths `./RAM`, `./Arn`, `./Bindings` and `./Alchemist`. `./OSS` and `./RDS` now export the whole service.

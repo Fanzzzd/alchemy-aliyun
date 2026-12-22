@@ -2,7 +2,7 @@ import { Resource } from "alchemy/Resource";
 import { Unowned } from "alchemy/AdoptPolicy";
 import { deepEqual, isResolved } from "alchemy/Diff";
 import { envStrings } from "alchemy/RuntimeContext";
-import { Effect, Redacted } from "effect";
+import { Effect, Option, Redacted } from "effect";
 import { z } from "zod";
 import { parseAcsArn, ramArn } from "../Arn.js";
 import { physical, provider, optional, replacement, withBindings } from "../Lifecycle.js";
@@ -12,7 +12,13 @@ import type { Client } from "../Protocol/client.js";
 import { sha256 } from "../Protocol/common.js";
 import type { RamPolicyStatement } from "../RAM/PolicyDocument.js";
 import { endpointHost, type AliyunRegion } from "../Region.js";
-import { removePermissions, withPermissions, type FunctionPermissions } from "./permissions.js";
+import {
+  permissionNames,
+  policyNameFor,
+  removePermissions,
+  withPermissions,
+  type FunctionPermissions,
+} from "./permissions.js";
 
 type Code =
   | {
@@ -127,8 +133,12 @@ const get = Effect.fn(function* (c: Client, name: string) {
 /** Whether Function Compute is still applying a create or an update. */
 const isUpdating = (fn: { state?: string | null; lastUpdateStatus?: string | null }) =>
   fn.state === "Pending" || fn.lastUpdateStatus === "InProgress";
-/** The role the function runs as now, and whether that may be about to change. */
-const liveFunction = (c: Client, name: string) =>
+/**
+ * Whether Function Compute says that the function runs with `role` and is done
+ * with every change. A function that is gone, a value that is missing and a state
+ * nobody knows all mean no.
+ */
+const settledOn = (c: Client, name: string, role: string) =>
   optional(
     c.fc(
       "GetFunction",
@@ -141,7 +151,14 @@ const liveFunction = (c: Client, name: string) =>
         lastUpdateStatus: z.string().nullish(),
       }),
     ),
-  ).pipe(Effect.map((row) => row && { role: row.role, updating: isUpdating(row) }));
+  ).pipe(
+    Effect.map(
+      (row) =>
+        row?.role?.toLowerCase() === role.toLowerCase() &&
+        ["Active", "Inactive", "Failed"].includes(row.state ?? "") &&
+        ["Successful", "Failed"].includes(row.lastUpdateStatus ?? ""),
+    ),
+  );
 /**
  * Whether Function Compute cannot use the role yet. A new role takes a moment to
  * reach it. A caller without permission does not get it by waiting, so that
@@ -219,18 +236,13 @@ export const functionProvider = provider(Function, (client) => ({
       const previous = output?.ramBinding;
       let ramBinding: Attributes["ramBinding"];
       if (statements.length) {
+        const names = yield* permissionNames(id, instanceId);
         const declared = yield* declaredRole(news);
-        const roleName = declared?.roleName ?? (yield* physical(id + "-role", instanceId));
+        const roleName = declared?.roleName ?? names.managedRole;
         ramBinding = {
           roleName,
           roleArn: declared?.arn ?? ramArn(yield* c.accountId, "role/" + roleName),
-          // A policy belongs to one role, so a change of roles never touches the old one's.
-          policyName:
-            previous?.roleName === roleName
-              ? previous.policyName
-              : (yield* physical(id + "-bindings", instanceId)) +
-                "-" +
-                sha256(roleName).slice(0, 8),
+          policyName: yield* policyNameFor(names, roleName, statements),
           managedRole: !declared,
         };
       }
@@ -311,25 +323,37 @@ export const functionProvider = provider(Function, (client) => ({
       const result = yield* ramBinding
         ? withPermissions(c, {
             next: ramBinding,
-            previous,
             statements,
             write,
             settle,
-            exists: live !== undefined,
-            live: liveFunction(c, name),
+            keptOldRole:
+              oldRole && oldRole.toLowerCase() !== ramBinding.roleArn.toLowerCase()
+                ? settledOn(c, name, oldRole)
+                : Effect.succeed(false),
           })
         : Effect.andThen(write, settle);
       // The function no longer uses the old role or policy.
-      if (previous && previous.policyName !== ramBinding?.policyName)
-        yield* removePermissions(c, previous, ramBinding?.roleName);
+      if (previous || ramBinding)
+        yield* removePermissions(c, yield* permissionNames(id, instanceId), {
+          old: previous,
+          keep: ramBinding,
+        });
       return ramBinding ? { ...result, ramBinding } : result;
     }),
-  delete: ({ output }) =>
+  delete: ({ id, instanceId, olds, output }) =>
     Effect.gen(function* () {
       const c = yield* client(output.region);
       yield* optional(
         c.fc("DeleteFunction", "DELETE", path + "/" + output.functionName, undefined, z.unknown()),
       );
-      if (output.ramBinding) yield* removePermissions(c, output.ramBinding);
+      if (!output.ramBinding) return;
+      const names = yield* permissionNames(id, instanceId);
+      // The last deployment may have failed on its way to one of these roles.
+      const declared = yield* Effect.option(declaredRole(olds));
+      const roles = [names.managedRole, Option.getOrUndefined(declared)?.roleName];
+      yield* removePermissions(c, names, {
+        old: output.ramBinding,
+        roles: roles.filter((role) => role !== undefined),
+      });
     }),
 }));

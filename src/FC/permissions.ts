@@ -1,8 +1,13 @@
 import { type Cause, Effect, Exit } from "effect";
 import { checked, isRejection, type AliyunError } from "../Errors.js";
+import { physical } from "../Lifecycle.js";
 import type { Client } from "../Protocol/client.js";
+import { sha256 } from "../Protocol/common.js";
 import {
+  getRole,
   grantBound,
+  listBound,
+  policyText,
   putRole,
   readBound,
   removeRole,
@@ -12,7 +17,7 @@ import {
   type BoundPolicy,
 } from "../RAM/api.js";
 import {
-  MAX_POLICY_DOCUMENT_BYTES,
+  canonicalizePolicyDocument,
   policyFromStatements,
   type RamPolicyStatement,
 } from "../RAM/PolicyDocument.js";
@@ -24,12 +29,32 @@ export interface FunctionPermissions extends BoundPolicy {
   managedRole: boolean;
 }
 
-/** What tells which permissions a function needs. */
-export interface LiveFunction {
-  role?: string | null;
-  /** Whether Function Compute is still applying a change. */
-  updating: boolean;
+/** What Alchemy calls the things in RAM that belong to one function. */
+export interface PermissionNames {
+  /** What the name of every policy of the function starts with. */
+  policyPrefix: string;
+  /** The role of a function that names none. */
+  managedRole: string;
 }
+export const permissionNames = Effect.fn(function* (id: string, instanceId: string) {
+  return {
+    policyPrefix: (yield* physical(id + "-bindings", instanceId)) + "-",
+    managedRole: yield* physical(id + "-role", instanceId),
+  };
+});
+/**
+ * The policy for these statements on this role. Another role or other statements
+ * make another name, so a deployment never writes over a policy in use.
+ */
+export const policyNameFor = (
+  names: PermissionNames,
+  roleName: string,
+  statements: readonly RamPolicyStatement[],
+) =>
+  checked(() => {
+    const text = canonicalizePolicyDocument(policyFromStatements(statements));
+    return names.policyPrefix + [roleName, text].map((s) => sha256(s).slice(0, 8)).join("-");
+  });
 
 const putManagedRole = (c: Client, roleName: string) =>
   putRole(c, {
@@ -53,81 +78,90 @@ const rejected = (cause: Cause.Cause<unknown>) =>
   cause.reasons.length > 0 &&
   cause.reasons.every((reason) => reason._tag === "Fail" && isRejection(reason.error));
 
-/** Delete the policy of a function, and the role when Alchemy created it. */
+/**
+ * Delete what a function no longer needs: the policy in `old`, and every policy
+ * that a deployment without a clear end left on the same role, on the role in
+ * `keep`, or on one of `roles`. The policy and the role in `keep` stay. Any other
+ * role goes when Alchemy created it for the function.
+ */
 export const removePermissions = Effect.fn(function* (
   c: Client,
-  old: FunctionPermissions,
-  keepRole?: string,
+  names: PermissionNames,
+  options: { old?: FunctionPermissions; keep?: FunctionPermissions; roles?: readonly string[] },
 ) {
-  yield* revokeBound(c, old);
-  if (old.managedRole && old.roleName !== keepRole) yield* removeRole(c, old.roleName);
+  const { old, keep, roles = [] } = options;
+  for (const roleName of new Set([old?.roleName, keep?.roleName, ...roles])) {
+    if (!roleName) continue;
+    const isOld = roleName === old?.roleName;
+    const found = yield* listBound(c, roleName, names.policyPrefix);
+    const policies = new Set([...(isOld ? [old.policyName] : []), ...(found ?? [])]);
+    if (keep) policies.delete(keep.policyName);
+    for (const policyName of policies) yield* revokeBound(c, { roleName, policyName });
+    const managed = (isOld && old.managedRole) || roleName === names.managedRole;
+    if (found && managed && roleName !== keep?.roleName) yield* removeRole(c, roleName);
+  }
 });
 
 /**
  * Bring a function to the permissions in `next` without a moment in which
- * either version of it lacks one, or a role has one it was not given.
+ * either version of it lacks one.
  *
- * A function that keeps its role gets the new statements in addition to the old
- * ones, and loses the old ones after it moved on. A function that gets another
- * role finds a policy of its own there. The old role and its policy stay as
- * they are until the caller removes them.
+ * The new statements get a policy of their own, next to whatever is on the role.
+ * No policy that is there already changes, so the function that runs now keeps
+ * its permissions, on this role or on another. The caller removes the old ones
+ * after this succeeds.
  *
- * When something fails, the staged permissions are taken back unless the
- * function may run with them. How to tell depends on the role:
+ * When something fails, the staged policy is taken back, and the role if it is
+ * new, once it is sure that the function does not run with them:
  *
- * - a function that did not have the role before runs with the new permissions
- *   when it has the role now, or when an update that nobody refused is under way;
- * - a function that had the role all along looks the same either way, so only
- *   the failure decides. A request that was refused at every attempt, or never
- *   sent, changed nothing, and the policy goes back to what it was, or away if it
- *   is new. Otherwise the role keeps both until the next deployment.
+ * - a request that was refused at every attempt, or never sent, changed nothing;
+ * - after any other failure Function Compute has to say that the function still
+ *   has its earlier role, and that no change is under way.
+ *
+ * In every other case they stay, together with the old ones, until the next
+ * deployment. A function that keeps its role is always such a case, because it
+ * looks the same before and after the update.
  */
 export const withPermissions = Effect.fn(function* <A, R>(
   c: Client,
   options: {
     next: FunctionPermissions;
-    previous: FunctionPermissions | undefined;
     statements: readonly RamPolicyStatement[];
     /** The request that makes the function run with the role. */
     write: Effect.Effect<unknown, AliyunError, R>;
     /** Wait for the function to be ready. */
     settle: Effect.Effect<A, AliyunError, R>;
-    /** Whether `write` changes a function that is there already. */
-    exists: boolean;
-    /** The function as it is now, if there is one. */
-    live: Effect.Effect<LiveFunction | undefined, AliyunError, R>;
+    /** Whether it is sure that the function still runs with the role it had, and that is another one. */
+    keptOldRole: Effect.Effect<boolean, AliyunError, R>;
   },
 ) {
-  const { next, previous, statements, write, settle, exists, live } = options;
-  const hasRole = (fn: LiveFunction | undefined) =>
-    fn?.role?.toLowerCase() === next.roleArn.toLowerCase();
-  const hadRole = previous?.policyName === next.policyName || (exists && hasRole(yield* live));
+  const { next, statements, write, settle, keptOldRole } = options;
+  // Whatever RAM would not take has to fail before anything changes.
+  yield* policyText(next.policyName, yield* checked(() => policyFromStatements(statements)));
   const before = yield* readBound(c, next);
+  const newRole = next.managedRole && !(yield* getRole(c, next.roleName));
 
-  const takeBack = (mayHaveArrived: boolean) =>
+  const takeBack = Effect.gen(function* () {
+    yield* restoreBound(c, next, before);
+    if (newRole) yield* removeRole(c, next.roleName);
+  });
+  const undo = (unchanged: Effect.Effect<boolean, AliyunError, R>) =>
     compensate(
       `the permissions staged on RAM role ${next.roleName}`,
-      Effect.gen(function* () {
-        if (hadRole) {
-          if (!mayHaveArrived) yield* restoreBound(c, next, before);
-          return;
-        }
-        const now = yield* live;
-        if (hasRole(now) || (mayHaveArrived && now?.updating)) return;
-        yield* removePermissions(c, next, previous?.roleName);
-      }),
+      Effect.flatMap(unchanged, (sure) =>
+        sure
+          ? takeBack
+          : Effect.logWarning(
+              `Kept the permissions staged on RAM role ${next.roleName}, because the function may run with them. The next deployment settles it`,
+            ),
+      ),
     );
-  const old = (hadRole && before?.statements) || [];
-  const both = [...old, ...statements];
-  // Two full policies may not fit into one. The new version then comes first.
-  const union = yield* checked(() => policyFromStatements(both));
-  const fits = Buffer.byteLength(JSON.stringify(union)) <= MAX_POLICY_DOCUMENT_BYTES;
   yield* Effect.gen(function* () {
     if (next.managedRole) yield* putManagedRole(c, next.roleName);
-    yield* grantBound(c, next, fits ? both : statements);
-  }).pipe(whenFailed(() => takeBack(false)));
-  yield* write.pipe(whenFailed((cause) => takeBack(!rejected(cause))));
-  const result = yield* settle.pipe(whenFailed(() => takeBack(true)));
-  if (old.length) yield* grantBound(c, next, statements);
-  return result;
+    yield* grantBound(c, next, statements);
+  }).pipe(whenFailed(() => undo(Effect.succeed(true))));
+  yield* write.pipe(
+    whenFailed((cause) => undo(rejected(cause) ? Effect.succeed(true) : keptOldRole)),
+  );
+  return yield* settle.pipe(whenFailed(() => undo(keptOldRole)));
 });

@@ -100,6 +100,17 @@ const listVersions = (c: Client, policyName: string) =>
     );
 const deleteVersion = (c: Client, PolicyName: string, VersionId: string) =>
   optional(c.rpc("ram", "DeletePolicyVersion", { PolicyName, VersionId }, z.unknown()));
+/** The text RAM gets for a policy. It fails when RAM would not take the name or the size. */
+export const policyText = Effect.fn(function* (policyName: string, document: RamPolicyDocument) {
+  yield* checkName("policy name", policyName, /^[A-Za-z0-9-]{1,128}$/);
+  const text = canonicalizePolicyDocument(document);
+  const size = Buffer.byteLength(text);
+  if (size > MAX_POLICY_DOCUMENT_BYTES)
+    return yield* invalid(
+      `RAM policy ${policyName} is ${size} bytes and RAM allows ${MAX_POLICY_DOCUMENT_BYTES}. Split its statements over several policies or hosts`,
+    );
+  return text;
+});
 /**
  * Make `document` the default version of a custom policy, creating the policy
  * when it does not exist. At the version limit the oldest non-default version
@@ -110,13 +121,7 @@ export const putPolicy = Effect.fn(function* (
   policy: { policyName: string; document: RamPolicyDocument; description?: string },
 ) {
   const { policyName, description } = policy;
-  yield* checkName("policy name", policyName, /^[A-Za-z0-9-]{1,128}$/);
-  const PolicyDocument = canonicalizePolicyDocument(policy.document);
-  const size = Buffer.byteLength(PolicyDocument);
-  if (size > MAX_POLICY_DOCUMENT_BYTES)
-    return yield* invalid(
-      `RAM policy ${policyName} is ${size} bytes and RAM allows ${MAX_POLICY_DOCUMENT_BYTES}. Split its statements over several policies or hosts`,
-    );
+  const PolicyDocument = yield* policyText(policyName, policy.document);
   const live = yield* getPolicy(c, policyName);
   if (!live)
     yield* c.rpc(
@@ -211,12 +216,16 @@ export const attachPolicy = (c: Client, to: Grantee, policy: PolicyRef) =>
   );
 export const detachPolicy = (c: Client, from: Grantee, policy: PolicyRef) =>
   optional(attachments[from.kind].detach(c, attachment(from, policy))).pipe(Effect.asVoid);
-/** Whether `policy` is attached. RAM returns every attached policy in one page. */
-export const isAttached = (c: Client, to: Grantee, policy: PolicyRef) =>
+/** Every policy attached to `to`, in one page, or undefined when there is no `to`. */
+const attachedTo = (c: Client, to: Grantee) =>
   optional(attachments[to.kind].list(c, { [to.kind + "Name"]: to.name })).pipe(
-    Effect.map((r) =>
+    Effect.map((r) => r?.Policies.Policy),
+  );
+export const isAttached = (c: Client, to: Grantee, policy: PolicyRef) =>
+  attachedTo(c, to).pipe(
+    Effect.map((attached) =>
       Boolean(
-        r?.Policies.Policy.some(
+        attached?.some(
           (p) => p.PolicyName === policy.policyName && p.PolicyType === policy.policyType,
         ),
       ),
@@ -320,6 +329,15 @@ export const readBound = Effect.fn(function* (c: Client, bound: BoundPolicy) {
     attached: yield* isAttached(c, boundTo(bound), boundPolicy(bound)),
   };
 });
+/** The names on a role that start with `prefix`, or undefined when there is no such role. */
+export const listBound = (c: Client, roleName: string, prefix: string) =>
+  attachedTo(c, { kind: "Role", name: roleName }).pipe(
+    Effect.map((attached) =>
+      attached
+        ?.filter((p) => p.PolicyType === "Custom" && p.PolicyName.startsWith(prefix))
+        .map((p) => p.PolicyName),
+    ),
+  );
 /** Put the statements in the bound policy and attach it. RAM has no inline policies. */
 export const grantBound = Effect.fn(function* (
   c: Client,

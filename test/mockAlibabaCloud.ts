@@ -554,7 +554,7 @@ export async function mockAlibabaCloud() {
         lastModifiedTime: "2026-01-02T03:04:05Z",
         codeChecksum: null,
         functionArn: null,
-        lastUpdateStatus: null,
+        lastUpdateStatus: "Successful",
         qualifier: p.qualifier ?? null,
         triggerId: id(),
         httpTrigger:

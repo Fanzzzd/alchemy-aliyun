@@ -12,8 +12,10 @@ type Details = Failure & {
    */
   reason?: "CallerDenied" | "RoleNotAssumable";
   /**
-   * An earlier attempt of the same request got no clear answer. If the request
-   * changes something, it may have done so, although the last attempt was refused.
+   * No clear answer came to the request, or to an earlier attempt of it: the
+   * connection broke, the server failed, or the answer is unreadable. If the
+   * request changes something, it may have done so, although the last attempt
+   * was refused.
    */
   uncertain?: true;
 };
@@ -46,6 +48,8 @@ const isAnswer = (error: unknown) =>
   error instanceof AliyunNotFoundError ||
   error instanceof AliyunThrottledError ||
   error instanceof AliyunConflictError;
+/** Whether an answer with this status says no. A gateway may send a 408 after the request arrived. */
+const refuses = (status: number) => status >= 400 && status < 500 && status !== 408;
 /**
  * Whether Alibaba Cloud refused a request, so that nothing changed. A timeout,
  * a lost connection, a server error or an unreadable answer leaves that open,
@@ -53,11 +57,7 @@ const isAnswer = (error: unknown) =>
  */
 export const isRejection = (error: unknown) =>
   error instanceof AliyunValidationError ||
-  (isAnswer(error) &&
-    !error.uncertain &&
-    error.status >= 400 &&
-    error.status < 500 &&
-    error.status !== 408);
+  (isAnswer(error) && !error.uncertain && refuses(error.status));
 export const invalid = (message: string) => new AliyunValidationError({ message });
 /** Run a check that throws `AliyunValidationError` and fail with that error. */
 export const checked = <A>(check: () => A) =>
@@ -76,7 +76,8 @@ const transient = ({ status, code }: Details, idempotent = false) => {
     ([500, 502, 503, 504].includes(status) || code === "ServiceUnavailable")
   );
 };
-export function apiError(d: Details) {
+export function apiError(details: Details) {
+  const d: Details = refuses(details.status) ? details : { ...details, uncertain: true };
   if (
     d.status === 404 ||
     d.code === "DomainRecordNotBelongToUser" ||

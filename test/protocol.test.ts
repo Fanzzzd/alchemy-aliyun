@@ -529,6 +529,39 @@ it("retries 400 throttling and transport failures only for safe operations", () 
       ),
     );
   }));
+it("says when nobody knows whether a request took effect", () =>
+  withCloud(async (cloud) => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const c = yield* (yield* Aliyun.AliyunEnvironment)();
+        type Fault = NonNullable<ReturnType<typeof cloud.faults.get>>[number];
+        const failWith = (fault: Fault, schema: z.ZodType = z.unknown()) => {
+          cloud.faults.set("AddDomainRecord", [fault]);
+          const record = { DomainName: "example.app", RR: "www", Type: "A", Value: "192.0.2.1" };
+          return Effect.flip(c.rpc("alidns", "AddDomainRecord", record, schema));
+        };
+        for (const [fault, code] of [
+          ["garbled", "MalformedResponse"],
+          ["disconnect", "TransportError"],
+          [500, "ServiceUnavailable"],
+          [{ status: 408, code: "RequestTimeout" }, "RequestTimeout"],
+        ] as const)
+          expect(yield* failWith(fault)).toMatchObject({ code, uncertain: true });
+        // The answer is JSON and lacks what it should have.
+        cloud.dns.clear();
+        expect(yield* failWith(undefined, z.object({ Other: z.string() }))).toMatchObject({
+          code: "MalformedResponse",
+          status: 200,
+          uncertain: true,
+        });
+        for (const status of [400, 403, 404, 409, 412])
+          expect(yield* failWith({ status, code: "Refused" })).not.toHaveProperty("uncertain");
+      }).pipe(
+        Effect.provide(Aliyun.AliyunEnvironment.layer(cloud.credentials)),
+        Effect.provide(FetchHttpClient.layer),
+      ),
+    );
+  }));
 it("rejects misrouted requests, incorrect FC formats and missing DNS prerequisites", () =>
   withCloud(async (cloud) => {
     await Effect.runPromise(
