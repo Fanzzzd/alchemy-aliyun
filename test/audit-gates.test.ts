@@ -49,6 +49,15 @@ const GET = "src/OSS/GetObjectHttp.ts";
 const GRANT = 'grants: [{ action: "oss:GetObject", on: "objects" }],';
 const INVOKE = "src/FC/InvokeFunctionHttp.ts";
 const CLIENT = "src/Protocol/client.ts";
+const BINDING = "src/OSS/BindingHttp.ts";
+const COPY = "src/OSS/CopyObjectHttp.ts";
+/** Give every OSS binding a wildcard, put together so that no text shows it, on one condition. */
+const wideWhen = (condition: string): Change => ({
+  path: BINDING,
+  from: "...options.grants,",
+  to: `...options.grants,
+            ...(${condition} ? [{ action: ["oss", "*"].join(":"), on: "objects" as const }] : []),`,
+});
 const importOf = (path: string) => ({ path, from: 'import { Effect, Layer } from "effect";' });
 const define = (path: string, code: string): Change => ({
   ...importOf(path),
@@ -154,6 +163,70 @@ const mutations: Record<
       [
         /BindingHttp\.ts:\d+ has a grant that is not written out/,
         "Aliyun.OSS.HeadObject asks for oss:PutObject, which src/OSS/HeadObjectHttp.ts does not say",
+      ],
+    ],
+    [
+      "a wildcard for an option that is explicitly false",
+      [wideWhen("(choices as Record<string, unknown>).versioned === false")],
+      [
+        'Aliyun.OSS.GetObject asks for the action "oss:*" with versioned: false',
+        "Aliyun.OSS.GetObject does not treat an option like a missing one when it is not true, with versioned: false",
+        // Also for a binding that has no such option.
+        'Aliyun.OSS.PutObject asks for the action "oss:*" with versioned: false',
+      ],
+    ],
+    [
+      "a wildcard for an option that is explicitly undefined",
+      [
+        wideWhen(
+          '"versioned" in choices && (choices as Record<string, unknown>).versioned === undefined',
+        ),
+      ],
+      ['Aliyun.OSS.GetObject asks for the action "oss:*" with versioned: undefined'],
+    ],
+    [
+      "a wildcard for two options together",
+      [
+        wideWhen(
+          "(choices as Record<string, unknown>).versioned === true && (choices as Record<string, unknown>).includeListObjects === false",
+        ),
+      ],
+      [
+        /Aliyun\.OSS\.HeadObject asks for the action "oss:\*" with (versioned: true|includeListObjects: false) and /,
+      ],
+    ],
+    [
+      "a grant for a call without options",
+      [
+        {
+          path: BINDING,
+          from: "choices: { readonly [K in Option]?: boolean } = {},",
+          to: "choices: { readonly [K in Option]?: boolean } = { versioned: true } as {},",
+        },
+      ],
+      [
+        "Aliyun.OSS.GetObject does not treat an option like a missing one when it is not true, without options",
+      ],
+    ],
+    [
+      "options that count as on when they are text",
+      [{ path: BINDING, from: "choices[name as Option] === true", to: "choices[name as Option]" }],
+      [
+        'Aliyun.OSS.DeleteObject does not treat an option like a missing one when it is not true, with versioned: "false"',
+      ],
+    ],
+    [
+      "an option that counts as on when it is false",
+      [{ path: COPY, from: "options.versioned === true", to: "options.versioned !== undefined" }],
+      [
+        "Aliyun.OSS.CopyObject does not treat an option like a missing one when it is not true, with versioned: false",
+      ],
+    ],
+    [
+      "a binding that hides which options it has",
+      [wideWhen('Object.keys(choices).join() === "wide"')],
+      [
+        "Aliyun.OSS.GetObject could not be run: Error: it lists its options, so nobody can tell which ones there are",
       ],
     ],
     [
@@ -294,6 +367,117 @@ export const Hidden = declare<Resource<"Aliyun.FC.Hidden", {}, {}>>("Aliyun.FC.H
       [
         "src/Region.ts: oss is oss-cn-hongkong-internal.aliyuncs.com, documented as oss-cn-hongkong.aliyuncs.com",
         "Aliyun.OSS.GetObject in cn-hongkong goes to audit-bucket.oss-cn-hongkong-internal.aliyuncs.com",
+      ],
+    ],
+    [
+      "HEAD instead of GET for an object",
+      [{ path: GET, from: 'c.oss(bucket, "GET",', to: 'c.oss(bucket, "HEAD",' }],
+      [
+        "Aliyun.OSS.GetObject in cn-hongkong sends HeadObject HEAD /a%20folder/one%2Btwo.txt, documented as GetObject GET /a%20folder/one%2Btwo.txt",
+        "Aliyun.OSS.GetObject of a version in ap-southeast-1 sends HeadObject HEAD ",
+      ],
+    ],
+    [
+      "GET instead of HEAD for an object",
+      [{ path: "src/OSS/object.ts", from: '"HEAD"', to: '"GET"' }],
+      [
+        "Aliyun.OSS.HeadObject in cn-hongkong sends GetObject GET /a%20folder/one%2Btwo.txt, documented as HeadObject HEAD /",
+        "Aliyun.OSS.BucketObject in cn-hongkong does not send HeadObject HEAD /a%20folder/one.txt",
+      ],
+    ],
+    [
+      "a delete that loses the version",
+      [
+        {
+          path: "src/OSS/DeleteObjectHttp.ts",
+          from: '"DELETE", { versionId }',
+          to: '"DELETE", { versionId: versionId && undefined }',
+        },
+      ],
+      [
+        "Aliyun.OSS.DeleteObject of a version in cn-hongkong sends DeleteObject DELETE /a%20folder/one%2Btwo.txt, documented as DeleteObject DELETE /a%20folder/one%2Btwo.txt?versionId=CAEQ%2F1%2B2%3D",
+      ],
+    ],
+    [
+      "a copy that loses its source",
+      [{ path: COPY, from: '"x-oss-copy-source":', to: '"x-oss-meta-source":' }],
+      [
+        "Aliyun.OSS.CopyObject in cn-hongkong sends PutObject PUT /copy.txt, documented as CopyObject PUT /copy.txt",
+        /Aliyun\.OSS\.CopyObject in cn-hongkong sends the headers .*documented as \[\["x-oss-copy-source",/,
+      ],
+    ],
+    [
+      "a copy into the source bucket",
+      [{ path: COPY, from: "target.name,\n", to: "origin.name,\n" }],
+      [
+        "Aliyun.OSS.CopyObject in cn-hongkong sends to the bucket audit-bucket, documented as audit-copy",
+      ],
+    ],
+    [
+      "an upload that drops the protection against overwriting",
+      [
+        {
+          path: "src/OSS/object.ts",
+          from: 'headers["x-oss-forbid-overwrite"] = "true"',
+          to: 'headers["x-oss-object-acl"] = "public-read"',
+        },
+      ],
+      [
+        /Aliyun\.OSS\.PutObject with every setting in cn-hongkong sends the headers .*"x-oss-object-acl","public-read".*documented as .*"x-oss-forbid-overwrite","true"/,
+      ],
+    ],
+    [
+      "a list with another prefix",
+      [
+        {
+          path: "src/OSS/ListObjectsV2Http.ts",
+          from: "prefix: request?.prefix,",
+          to: "prefix: request?.startAfter,",
+        },
+      ],
+      [
+        /Aliyun\.OSS\.ListObjectsV2 with every parameter in cn-hongkong sends ListObjectsV2 GET \S*prefix=a%20folder%2Fb\S*, documented as/,
+      ],
+    ],
+    [
+      "a signed URL for a version that names none",
+      [
+        {
+          path: "src/OSS/PresignGetObjectHttp.ts",
+          from: "versionId: request.versionId,",
+          to: "",
+        },
+      ],
+      [
+        /Aliyun\.OSS\.PresignGetObject of a version in cn-hongkong sends GetObject GET .*documented as .*versionId=/,
+      ],
+    ],
+    [
+      "a signed URL for another method",
+      [{ path: "src/OSS/PresignPutObjectHttp.ts", from: 'method: "PUT"', to: 'method: "GET"' }],
+      [
+        "Aliyun.OSS.PresignPutObject in cn-hongkong is not signed as documented: SignatureDoesNotMatch",
+      ],
+    ],
+    [
+      "a bucket setting that is sent to another one",
+      [{ path: "src/OSS/Bucket.ts", from: '{ encryption: "" },', to: '{ versioning: "" },' }],
+      [
+        "Aliyun.OSS.Bucket in cn-hongkong sends PutBucketVersioning PUT /?versioning, which is none of its operations",
+        "Aliyun.OSS.Bucket in cn-hongkong does not send PutBucketEncryption PUT /?encryption",
+      ],
+    ],
+    [
+      "an invocation that is always synchronous",
+      [
+        {
+          path: INVOKE,
+          from: '"x-fc-invocation-type": invocationType,',
+          to: '"x-fc-invocation-type": invocationType && "Sync",',
+        },
+      ],
+      [
+        /Aliyun\.FC\.InvokeFunction for later in cn-hongkong sends the headers .*documented as .*"Async"/,
       ],
     ],
     [

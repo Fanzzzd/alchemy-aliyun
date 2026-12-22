@@ -298,7 +298,7 @@ export const bucketProvider = provider(Bucket, (client) => ({
     optional(
       Effect.gen(function* () {
         const c = yield* client(output.region);
-        if (olds?.forceDestroy)
+        if (olds?.forceDestroy === true)
           yield* c.remove(output.bucketName, yield* c.list(output.bucketName, ""));
         yield* c.oss(output.bucketName, "DELETE");
       }),

@@ -186,7 +186,7 @@ export const makeOssState = (options: StateOptions = {}) =>
       const c = yield* client(options.region);
       const b = yield* stateBucketName(c, options);
       const create =
-        options.autoBootstrap && !(yield* optional(c.oss(b, "GET", { bucketInfo: "" })));
+        options.autoBootstrap === true && !(yield* optional(c.oss(b, "GET", { bucketInfo: "" })));
       if (create) yield* configureBucket(c, b, {}, true);
       const store = bucketObjects(c, b);
       yield* verifyConditions(store, options.prefix ?? "alchemy");

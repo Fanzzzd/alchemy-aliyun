@@ -9,5 +9,5 @@ Add RAM resources, least-privilege runtime bindings and presigned OSS URLs.
 - `FC.Function` takes a RAM role as `ramRole`, and creates one of its own when a binding needs it. New `FC.Alias`, `FC.AsyncInvokeConfig` and `FC.ConcurrencyConfig`.
 - `OSS.BucketObject` and `OSS.BucketPolicy`.
 - Deployments wait for new RAM roles and policies to propagate. `PropagationRetry` sets how long.
-- `presignOss4Url`, `Arn` helpers and `Alchemist.stateLifecycle`. `teardown` deletes only a state bucket that carries the record `bootstrap` leaves, unless `force` is set.
+- `presignOss4Url`, `Arn` helpers and `Alchemist.stateLifecycle`. `teardown` deletes only a state bucket that carries the record `bootstrap` leaves, unless `force` is `true`.
 - New subpaths `./RAM`, `./Arn`, `./Bindings` and `./Alchemist`. `./OSS` and `./RDS` now export the whole service.

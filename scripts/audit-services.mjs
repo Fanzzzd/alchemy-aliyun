@@ -7,8 +7,9 @@
 // - every binding has an `<Name>Http` layer;
 // - an active test with an `expect` uses every resource and every binding, and
 //   the one of a binding is in its `describe("<Name>")` block;
-// - every binding is run for every combination of its options, and may only ask
-//   for named actions on the one target it is bound to;
+// - every binding is run without options, with none set and with every combination
+//   of options that are missing, undefined, false, true or text. It may only ask for
+//   named actions on the one target it is bound to, and only `true` turns an option on;
 // - every grant in src/ is written out. An action that is not a plain literal, or
 //   a list of grants this audit cannot read, is a problem. So is a grant in the
 //   source that no combination of options asks for, or one that only shows up
@@ -159,32 +160,58 @@ function grantsIn(path, text) {
   return { problems, actions };
 }
 
+/** How a binding was called, for a message. @param {Record<string, unknown> | undefined} options */
+const withOptions = (options) => {
+  if (!options) return " without options";
+  const set = Object.entries(options).map(([name, value]) => `${name}: ${JSON.stringify(value)}`);
+  return set.length ? ` with ${set.join(" and ")}` : "";
+};
+/** The options that are on. Any other value has to do what leaving the option out does. */
+const enabledIn = (options = {}) =>
+  Object.keys(options)
+    .filter((name) => options[name] === true)
+    .toSorted()
+    .join();
+
 /** What a binding asked for that it should not have, and what it did not ask for. */
 function evaluationProblems({ id, path }, cases, actions) {
-  const problems = [];
+  /** Each problem, and the first call that has it. The simplest calls come first. */
+  const found = new Map();
   const scoped = new Set(actions.filter((a) => a.scoped).map((a) => a.action));
   const asked = new Set();
+  const expected = new Map(
+    cases.flatMap(({ options, statements }) =>
+      options && Object.values(options).every((value) => value === true)
+        ? [[enabledIn(options), JSON.stringify(statements)]]
+        : [],
+    ),
+  );
   for (const { options, statements } of cases) {
-    const when = options.length ? ` with ${options.join(" and ")}` : "";
-    if (!statements.length) problems.push(`${id} asks for no permission${when}`);
+    const refuse = (problem) => {
+      if (!found.has(problem)) found.set(problem, withOptions(options));
+    };
+    if (expected.get(enabledIn(options)) !== JSON.stringify(statements))
+      refuse(`${id} does not treat an option like a missing one when it is not true,`);
+    if (!statements.length) refuse(`${id} asks for no permission`);
     for (const statement of statements) {
       const { Effect: effect, Action, Resource, NotAction, NotResource } = statement;
       const names = [Action ?? []].flat();
       for (const action of names) {
         asked.add(action);
         if (typeof action !== "string" || !ACTION.test(action))
-          problems.push(`${id} asks for the action ${JSON.stringify(action)}${when}`);
+          refuse(`${id} asks for the action ${JSON.stringify(action)}`);
       }
       if (effect !== "Allow" || !names.length || NotAction || NotResource)
-        problems.push(`${id} asks for something else than an action${when}`);
+        refuse(`${id} asks for something else than an action`);
       const resources = [Resource ?? []].flat();
       const everywhere = names.length > 0 && names.every((action) => scoped.has(action));
-      if (!resources.length) problems.push(`${id} names no resource${when}`);
+      if (!resources.length) refuse(`${id} names no resource`);
       for (const resource of resources)
         if (!everywhere && !(typeof resource === "string" && ON_TARGET.test(resource)))
-          problems.push(`${id} asks for ${names} on ${JSON.stringify(resource)}${when}`);
+          refuse(`${id} asks for ${names} on ${JSON.stringify(resource)}`);
     }
   }
+  const problems = [...found].map(([problem, when]) => problem + when);
   const written = new Set(actions.map((a) => a.action));
   for (const action of asked)
     if (!written.has(action)) problems.push(`${id} asks for ${action}, which ${path} does not say`);
@@ -199,7 +226,7 @@ function evaluationProblems({ id, path }, cases, actions) {
  *   exports: Record<string, { types?: string, import?: string }>,
  *   registered: Record<string, string[]>,
  *   exported: Record<string, { root: string[], subpath: string[], ids: Record<string, string> }>,
- *   evaluated: Record<string, { options: string[], statements: any[] }[] | string>,
+ *   evaluated: Record<string, import("./lib/bindings.mjs").Case[] | string>,
  * }} repository `registered` has the functions of each provider, `ids` the
  * resources and bindings a service exports, and `evaluated` what each binding
  * asked for, or why it could not be run.
@@ -352,6 +379,6 @@ await main(import.meta, "audit-services", async () => {
   const cases = Object.values(repository.evaluated).flat().length;
   return {
     problems,
-    summary: `${resources} resources and ${bindings} bindings are complete. The bindings ask for what they say in ${cases} combinations of options.`,
+    summary: `${resources} resources and ${bindings} bindings are complete. The bindings ask for what they say in all ${cases} combinations of options.`,
   };
 });

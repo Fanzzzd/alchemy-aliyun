@@ -5,6 +5,9 @@
 //   request must have the host, API version, method, path and signature that
 //   Alibaba Cloud documents. scripts/lib/official.mjs has the documentation and
 //   scripts/lib/wire.mjs a signature check of its own, both independent of src/;
+// - the call of a binding sends exactly the one request that
+//   scripts/lib/scenarios.mjs writes down for it: operation, method, bucket, path,
+//   query, headers and body. A resource sends all of its operations, and no other;
 // - every operation that src/ names is among those requests. A call whose
 //   operation is not a plain literal is a problem, because nobody could tell;
 // - only the client signs requests;
@@ -18,7 +21,7 @@
 // It runs dist/, so run the build first.
 import { existsSync } from "node:fs";
 import { posix, resolve } from "node:path";
-import { captureRequests, identify } from "./lib/capture.mjs";
+import { captureRequests, identify, REGIONS } from "./lib/capture.mjs";
 import { hostsOf, OPERATIONS, ossOperation, protocolProblems } from "./lib/official.mjs";
 import {
   importBuilt,
@@ -30,6 +33,7 @@ import {
   withoutComments,
 } from "./lib/repository.mjs";
 import { bare, keyOf, lineAt, parse, pathOf, stringOf, walk } from "./lib/syntax.mjs";
+import { BUCKET, CALLS, RESOURCES, RPC } from "./lib/scenarios.mjs";
 import { verifyAcs3, verifyOss4 } from "./lib/wire.mjs";
 
 const DEPENDENCIES = ["fast-xml-parser", "zod"];
@@ -129,9 +133,23 @@ export function operationsIn(files) {
   return { operations, problems };
 }
 
-/** What is wrong with a captured request. */
+/** The bucket in the host of an OSS request. */
+const bucketOf = ({ host, region, account }) => {
+  const [endpoint] = hostsOf("oss", region, account);
+  const bucket = host.slice(0, -endpoint.length - 1);
+  if (host === `${bucket}.${endpoint}` && /^[a-z0-9-]+$/.test(bucket)) return bucket;
+};
+const readOss = (request) =>
+  ossOperation({
+    method: request.method,
+    bucket: bucketOf(request) ?? "",
+    key: decodeURIComponent(request.path.slice(1)),
+    query: new URLSearchParams(request.search),
+    headers: request.headers,
+  });
+/** What is wrong with a captured request, whatever it is for. */
 function requestProblems(request) {
-  const { from, protocol, method, host, path, headers, region, account } = request;
+  const { from, protocol, host, path, headers, region, account } = request;
   const where = `${from} in ${region}`;
   const problems = [];
   if (protocol !== "https:") problems.push(`${where} is sent over ${protocol}`);
@@ -141,22 +159,93 @@ function requestProblems(request) {
     if (error) problems.push(`${where} is not signed as documented: ${error}`);
     return problems;
   }
-  const [endpoint] = hostsOf("oss", region, account);
-  const bucket = host.slice(0, -endpoint.length - 1);
-  if (host !== `${bucket}.${endpoint}` || !/^[a-z0-9-]+$/.test(bucket))
+  const bucket = bucketOf(request);
+  if (!bucket) {
+    const [endpoint] = hostsOf("oss", region, account);
     return [...problems, `${where} goes to ${host}, documented as <bucket>.${endpoint}`];
+  }
   const { error } = verifyOss4({ ...request, path: `/${bucket}${path}` }, region, identify);
   if (error) problems.push(`${where} is not signed as documented: ${error}`);
   try {
-    ossOperation({
-      method,
-      bucket,
-      key: decodeURIComponent(path.slice(1)),
-      query: new URLSearchParams(request.search),
-      headers,
-    });
+    readOss(request);
   } catch (cause) {
     problems.push(`${where}: ${cause.message}`);
+  }
+  return problems;
+}
+
+/** Parameters that sign a URL, and headers that sign or trace a request. wire.mjs checks the signatures. */
+const SIGNATURE =
+  /^x-oss-(?:additional-headers|credential|date|security-token|signature|signature-version)=/;
+const TRANSPORT =
+  /^(?:authorization|b3|host|traceparent|x-acs-.+|x-oss-(?:content-sha256|date|security-token))$/;
+/** A request the way scenarios.mjs writes it down. */
+function written(request) {
+  const { method, path, search, headers } = request;
+  let operation = headers["x-acs-action"];
+  try {
+    operation ??= readOss(request).operation;
+  } catch {
+    operation = "Unknown";
+  }
+  const query = search
+    .split("&")
+    .filter((parameter) => parameter && !SIGNATURE.test(parameter))
+    .toSorted()
+    .join("&");
+  return `${operation} ${method} ${path}${query && "?" + query}`;
+}
+/** Every header that says what to do, in a fixed order. */
+const meaningOf = (headers) =>
+  JSON.stringify(
+    Object.entries(headers)
+      .filter(([name, value]) => value !== undefined && !TRANSPORT.test(name))
+      .toSorted(([a], [b]) => (a < b ? -1 : 1)),
+  );
+/** How the requests of one scenario differ from the one that is expected. */
+function callProblems(where, requests, { sends, bucket = BUCKET, headers = {}, body = "" }) {
+  const problems = [];
+  const expect = (what, sent, expected) => {
+    if (sent !== expected)
+      problems.push(`${where} sends ${what}${sent}, documented as ${expected}`);
+  };
+  expect("this many requests: ", requests.length, 1);
+  for (const request of requests) {
+    expect("", written(request), sends);
+    if (!request.headers["x-acs-action"]) expect("to the bucket ", bucketOf(request), bucket);
+    expect("the headers ", meaningOf(request.headers), meaningOf(headers));
+    expect("the body ", new TextDecoder().decode(request.body), body);
+  }
+  return problems;
+}
+/** Where what the package sent differs from scenarios.mjs. */
+function scenarioProblems(captured) {
+  const problems = [];
+  // Of RPC operations only the name differs. auditProtocol looks for those that are missing.
+  const calls = new Set(captured.map((r) => r.from).filter((from) => /^[a-z]+ [A-Z]/.test(from)));
+  for (const region of REGIONS) {
+    const sentBy = (from) => captured.filter((r) => r.from === from && r.region === region);
+    for (const from of calls) {
+      const sends = `${from.split(" ")[1]} POST /?Format=JSON`;
+      problems.push(...callProblems(`${from} in ${region}`, sentBy(from), { ...RPC, sends }));
+    }
+    for (const [from, expected] of Object.entries(CALLS))
+      problems.push(...callProblems(`${from} in ${region}`, sentBy(from), expected));
+    for (const [from, { sends }] of Object.entries(RESOURCES)) {
+      const where = `${from} in ${region}`;
+      const own = sentBy(from);
+      const sent = new Set(own.map(written));
+      const expected = new Set(sends.map((s) => s.replace("{region}", region)));
+      for (const request of sent)
+        if (!expected.has(request))
+          problems.push(`${where} sends ${request}, which is none of its operations`);
+      for (const request of expected)
+        if (!sent.has(request)) problems.push(`${where} does not send ${request}`);
+      for (const bucket of new Set(
+        own.flatMap((r) => (r.headers["x-acs-action"] ? [] : bucketOf(r))),
+      ))
+        if (bucket !== BUCKET) problems.push(`${where} sends to the bucket ${bucket}`);
+    }
   }
   return problems;
 }
@@ -179,6 +268,7 @@ export function auditProtocol({ files, declarations, manifest, endpointHost, exi
     ...unreadable,
     ...captured.problems,
     ...captured.requests.flatMap(requestProblems),
+    ...scenarioProblems(captured.requests),
   ];
   const sent = new Set(captured.requests.flatMap(({ headers }) => headers["x-acs-action"] ?? []));
   for (const { service, action, at } of operations) {
@@ -213,14 +303,18 @@ export function auditProtocol({ files, declarations, manifest, endpointHost, exi
 export async function collect() {
   const { endpointHost } = await importBuilt("dist/Region.js");
   const files = readTree("src", ".ts");
-  const calls = operationsIn(files).operations.filter(({ service }) => service !== "fc");
+  const calls = new Map(
+    operationsIn(files)
+      .operations.filter(({ service }) => service !== "fc")
+      .map((operation) => [`${operation.service} ${operation.action}`, operation]),
+  );
   return {
     files,
     declarations: readTree("dist", ".d.ts"),
     manifest: readManifest(),
     endpointHost,
     exists: (path) => existsSync(resolve(repoRoot, path)),
-    captured: await captureRequests(await importBuilt("dist/index.js"), calls),
+    captured: await captureRequests(await importBuilt("dist/index.js"), [...calls.values()]),
   };
 }
 

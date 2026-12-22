@@ -142,7 +142,7 @@ const BUCKET = {
   versioning: { GET: "GetBucketVersioning", PUT: "PutBucketVersioning" },
   versions: { GET: "ListObjectVersions" },
 };
-/** The same for objects. HEAD needs the permission of GET. */
+/** The same for objects. HEAD is `HeadObject`, and needs the permission of GET. */
 const OBJECT = {
   "": { DELETE: "DeleteObject", GET: "GetObject", HEAD: "GetObject", PUT: "PutObject" },
   acl: { GET: "GetObjectAcl", PUT: "PutObjectAcl" },
@@ -173,7 +173,7 @@ function copySource(source) {
   };
 }
 /**
- * What an OSS request does, and every permission it needs. It throws on a
+ * The operation of an OSS request, and every permission it needs. It throws on a
  * request it does not know, so a new operation cannot pass unchecked.
  * @param {{
  *   method: string,
@@ -207,7 +207,7 @@ export function ossOperation({ method, bucket, key, query, headers, deleted = []
   if (!key) {
     if (versionId) unknown();
     if (subresource === "list-type" && method === "GET" && query.get("list-type") === "2")
-      return { operation: "ListObjects", needs: [need("ListObjects")] };
+      return { operation: "ListObjectsV2", needs: [need("ListObjects")] };
     if (subresource === "delete" && method === "POST")
       return {
         operation: "DeleteMultipleObjects",
@@ -233,7 +233,7 @@ export function ossOperation({ method, bucket, key, query, headers, deleted = []
   if (from === undefined) {
     if (headers["x-oss-tagging"]) needs.push(need("PutObjectTagging"));
     if (headers["x-oss-object-acl"]) needs.push(need("PutObjectAcl"));
-    return { operation: action, versionId, needs };
+    return { operation: method === "HEAD" ? "HeadObject" : action, versionId, needs };
   }
   if (action !== "PutObject") unknown();
   const copyFrom = copySource(String(from));

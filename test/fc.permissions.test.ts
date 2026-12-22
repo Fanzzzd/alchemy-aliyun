@@ -29,6 +29,8 @@ const appWith = () => {
     role: undefined as "blue" | "green" | undefined,
     bound: ["read"] as ("read" | "write")[],
     memorySize: 256,
+    /** Name the role by its ARN, as for a role that another stack owns. */
+    byArn: false,
   };
   const stack = Effect.gen(function* () {
     const bucket = yield* OSS.Bucket("Uploads", { bucketName: "uploads-test" });
@@ -42,9 +44,14 @@ const appWith = () => {
       Effect.gen(function* () {
         if (current.bound.includes("read")) yield* OSS.GetObject(bucket);
         if (current.bound.includes("write")) yield* OSS.PutObject(bucket);
-        const ramRole = current.role && roles[current.role];
+        const role = current.role && roles[current.role];
         const { memorySize } = current;
-        return { ...nodeFunction, functionName: "app", memorySize, ramRole };
+        return {
+          ...nodeFunction,
+          functionName: "app",
+          memorySize,
+          ...(current.byArn ? { role: role?.arn } : { ramRole: role }),
+        };
       }).pipe(Effect.provide(OSS.bindings)),
     );
   });
@@ -232,6 +239,97 @@ describe("a function that keeps its role", () => {
       expect(actionsOf(w)).toEqual(["oss:GetObject", "oss:PutObject"]);
       await w.deploy(stack);
       expect(actionsOf(w)).toEqual(["oss:PutObject"]);
+    }),
+  );
+});
+
+describe("a function that gets its first binding on a role it already has", () => {
+  const lost = Array.from({ length: 5 }, () => ({ status: 500, code: "InternalServerError" }));
+  /** A running function with an external role and no bindings. */
+  const running = async (w: World, byArn: boolean) => {
+    const app = appWith();
+    Object.assign(app.current, { role: "blue", bound: [], byArn });
+    await w.deploy(app.stack);
+    expect(roleOf(w)).toBe("acs:ram::123456:role/blue");
+    expect(permissions(w)).toEqual({ roles: { blue: [], green: [] }, policies: {} });
+    return app;
+  };
+  for (const byArn of [false, true])
+    it(
+      `leaves nothing on a role named by ${byArn ? "ARN" : "resource"} when the update is refused`,
+      inCloud(async (w) => {
+        const { current, stack } = await running(w, byArn);
+        const old = permissions(w);
+        current.bound = ["read"];
+        w.cloud.faults.set("UpdateFunction", [refused]);
+        const since = w.cloud.actions.length;
+        await expect(w.deploy(stack)).rejects.toThrow(/InvalidArgument/);
+        expect(changes(w, since)).toEqual([
+          "CreatePolicy",
+          "AttachPolicyToRole",
+          "UpdateFunction",
+          "DetachPolicyFromRole",
+          "DeletePolicy",
+        ]);
+        expect(permissions(w)).toEqual(old);
+        expect(roleOf(w)).toBe("acs:ram::123456:role/blue");
+
+        await w.deploy(stack);
+        expect(actionsOf(w)).toEqual(["oss:GetObject"]);
+        await w.destroy(stack);
+        expect(permissions(w)).toEqual({ roles: {}, policies: {} });
+      }),
+    );
+  it(
+    "leaves nothing behind when attaching the policy is what fails",
+    inCloud(async (w) => {
+      const { current, stack } = await running(w, false);
+      const old = permissions(w);
+      current.bound = ["read"];
+      w.cloud.faults.set("AttachPolicyToRole", [{ status: 403, code: "NoPermission" }]);
+      const since = w.cloud.actions.length;
+      await expect(w.deploy(stack)).rejects.toThrow(/NoPermission/);
+      expect(changes(w, since)).not.toContain("UpdateFunction");
+      expect(permissions(w)).toEqual(old);
+    }),
+  );
+  it(
+    "keeps the permissions while nobody knows whether the update happened, and goes back to them",
+    inCloud(async (w) => {
+      const { current, stack } = await running(w, false);
+      current.bound = ["read"];
+      w.cloud.faults.set("UpdateFunction", [...lost]);
+      await expect(w.deploy(stack)).rejects.toThrow(/InternalServerError/);
+      expect(actionsOf(w)).toEqual(["oss:GetObject"]);
+      const kept = permissions(w);
+
+      // State does not know the policy, and the function may need it.
+      current.bound = ["write"];
+      w.cloud.faults.set("UpdateFunction", [refused]);
+      const since = w.cloud.actions.length;
+      await expect(w.deploy(stack)).rejects.toThrow(/InvalidArgument/);
+      expect(changes(w, since)).toContain("CreatePolicyVersion");
+      expect(permissions(w)).toEqual(kept);
+
+      await w.deploy(stack);
+      expect(actionsOf(w)).toEqual(["oss:PutObject"]);
+      await w.destroy(stack);
+      expect(permissions(w)).toEqual({ roles: {}, policies: {} });
+    }),
+  );
+  it(
+    "does not attach a policy again that was there and not attached",
+    inCloud(async (w) => {
+      const { current, stack } = await running(w, false);
+      current.bound = ["read"];
+      w.cloud.faults.set("UpdateFunction", [...lost]);
+      await expect(w.deploy(stack)).rejects.toThrow(/InternalServerError/);
+      w.cloud.ram.roles.get("blue")?.attached.clear();
+      const detached = permissions(w);
+      expect(Object.keys(detached.policies)).toHaveLength(1);
+      w.cloud.faults.set("UpdateFunction", [refused]);
+      await expect(w.deploy(stack)).rejects.toThrow(/InvalidArgument/);
+      expect(permissions(w)).toEqual(detached);
     }),
   );
 });

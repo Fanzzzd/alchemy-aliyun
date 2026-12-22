@@ -306,9 +306,20 @@ export interface BoundPolicy {
   roleName: string;
   policyName: string;
 }
-/** What the bound policy grants now. */
-export const boundStatements = (c: Client, policyName: string) =>
-  getPolicy(c, policyName).pipe(Effect.map((policy) => policy?.document.Statement ?? []));
+const boundTo = ({ roleName }: BoundPolicy): Grantee => ({ kind: "Role", name: roleName });
+const boundPolicy = ({ policyName }: BoundPolicy): PolicyRef => ({
+  policyName,
+  policyType: "Custom",
+});
+/** The bound policy as it is now, or undefined when there is none. */
+export const readBound = Effect.fn(function* (c: Client, bound: BoundPolicy) {
+  const policy = yield* getPolicy(c, bound.policyName);
+  if (!policy) return;
+  return {
+    statements: policy.document.Statement,
+    attached: yield* isAttached(c, boundTo(bound), boundPolicy(bound)),
+  };
+});
 /** Put the statements in the bound policy and attach it. RAM has no inline policies. */
 export const grantBound = Effect.fn(function* (
   c: Client,
@@ -319,16 +330,24 @@ export const grantBound = Effect.fn(function* (
     policyName: bound.policyName,
     document: yield* checked(() => policyFromStatements(statements)),
   });
-  yield* attachPolicy(
-    c,
-    { kind: "Role", name: bound.roleName },
-    { policyName: bound.policyName, policyType: "Custom" },
-  );
+  yield* attachPolicy(c, boundTo(bound), boundPolicy(bound));
 });
 /** Detach the bound policy from its role and delete it. */
 export const revokeBound = (c: Client, bound: BoundPolicy) =>
-  detachPolicy(
-    c,
-    { kind: "Role", name: bound.roleName },
-    { policyName: bound.policyName, policyType: "Custom" },
-  ).pipe(Effect.andThen(removePolicy(c, bound.policyName)));
+  detachPolicy(c, boundTo(bound), boundPolicy(bound)).pipe(
+    Effect.andThen(removePolicy(c, bound.policyName)),
+  );
+/** Bring the bound policy back to what {@link readBound} saw. */
+export const restoreBound = Effect.fn(function* (
+  c: Client,
+  bound: BoundPolicy,
+  before: Effect.Success<ReturnType<typeof readBound>>,
+) {
+  if (!before) return yield* revokeBound(c, bound);
+  if (!before.attached) yield* detachPolicy(c, boundTo(bound), boundPolicy(bound));
+  yield* putPolicy(c, {
+    policyName: bound.policyName,
+    document: { Version: "1", Statement: before.statements },
+  });
+  if (before.attached) yield* attachPolicy(c, boundTo(bound), boundPolicy(bound));
+});

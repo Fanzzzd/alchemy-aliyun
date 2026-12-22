@@ -12,6 +12,27 @@ const failure = (w: World, resource: Parameters<World["deploy"]>[0]) =>
     (e: unknown) => String(e),
   );
 
+describe("Bucket", () => {
+  it(
+    "is emptied before it is deleted only when forceDestroy is true",
+    inCloud(async (w) => {
+      let forceDestroy = "false" as unknown as boolean;
+      const stack = Effect.gen(function* () {
+        yield* OSS.Bucket("Site", { bucketName: "site-test", forceDestroy });
+      });
+      await w.deploy(stack);
+      const objects = w.cloud.buckets.get("site-test")?.objects;
+      objects?.set("private.csv", "name,salary");
+      await expect(w.destroy(stack)).rejects.toThrow(/BucketNotEmpty/);
+      expect([...(objects ?? [])]).toEqual([["private.csv", "name,salary"]]);
+      forceDestroy = true;
+      await w.deploy(stack);
+      await w.destroy(stack);
+      expect(w.cloud.buckets.size).toBe(0);
+    }),
+  );
+});
+
 describe("BucketObject", () => {
   it(
     "uploads only what changed, repairs drift and deletes the object",

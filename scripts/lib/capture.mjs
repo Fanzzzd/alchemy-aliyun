@@ -4,13 +4,13 @@
 import { Context, Effect, Layer, Redacted } from "effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { z } from "zod";
+import { ACCOUNT, BUCKET, bindingOf, CALLS, OBJECT_PATH, RESOURCES, RPC } from "./scenarios.mjs";
 
 /**
  * @typedef {import("./wire.mjs").WireRequest & {
  *   from: string, protocol: string, region: string, account: string,
  * }} Captured `from` says what sent the request.
  */
-const ACCOUNT = "123456";
 /**
  * Where the package runs. The first caller has a long-lived key and does not
  * know its account, the second one is a role session.
@@ -25,6 +25,8 @@ const PLACES = [
     accountId: ACCOUNT,
   },
 ];
+/** Where every scenario runs. */
+export const REGIONS = PLACES.map(({ region }) => region);
 /** The callers of captured requests, for checking their signatures. @param {string} accessKeyId */
 export const identify = (accessKeyId) => PLACES.find((p) => p.accessKeyId === accessKeyId);
 
@@ -32,7 +34,9 @@ export const identify = (accessKeyId) => PLACES.find((p) => p.accessKeyId === ac
 const textOf = (bytes) => new TextDecoder().decode(bytes);
 /** Just enough of Alibaba Cloud to take the providers through a resource's life. */
 function fakeCloud(region) {
-  const stored = new Map();
+  const stored = new Map([
+    [`${BUCKET}.oss-${region}.aliyuncs.com${OBJECT_PATH}`, { body: "text", headers: {} }],
+  ]);
   const answer = (body, status = 200, headers = {}) =>
     new Response(status === 204 ? null : body, { status, headers });
   const missing = (method, Code) =>
@@ -94,102 +98,6 @@ function fakeCloud(region) {
   };
 }
 
-const inFunction = { functionName: "audit" };
-/**
- * A create and an update of every resource whose requests differ by path or
- * query. Together with a read and a delete they send every operation once.
- */
-const RESOURCES = {
-  "Aliyun.FC.Function": [
-    {
-      ...inFunction,
-      runtime: "nodejs22",
-      handler: "index.handler",
-      code: { zipFile: "UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA==" },
-      tags: { old: "1" },
-    },
-    { tags: { new: "2" } },
-  ],
-  "Aliyun.FC.Alias": [{ ...inFunction, aliasName: "live", versionId: "1" }, { versionId: "2" }],
-  "Aliyun.FC.Trigger": [
-    {
-      ...inFunction,
-      triggerName: "cron",
-      triggerType: "timer",
-      cronExpression: "@every 1h",
-      payload: "",
-    },
-    { cronExpression: "@every 2h" },
-  ],
-  "Aliyun.FC.AsyncInvokeConfig": [
-    { ...inFunction, maxAsyncRetryAttempts: 1 },
-    { maxAsyncRetryAttempts: 2 },
-  ],
-  "Aliyun.FC.ConcurrencyConfig": [
-    { ...inFunction, reservedConcurrency: 1 },
-    { reservedConcurrency: 2 },
-  ],
-  "Aliyun.FC.CustomDomain": [
-    { domainName: "audit.example.com", protocol: "HTTP", routeConfig: { routes: [] } },
-    { protocol: "HTTP" },
-  ],
-  "Aliyun.OSS.Bucket": [
-    {
-      bucketName: "audit-bucket",
-      tags: { a: "b" },
-      cors: [{ allowedOrigins: ["*"], allowedMethods: ["GET"] }],
-      lifecycle: [{ id: "old", prefix: "logs/", days: 1 }],
-      forceDestroy: true,
-    },
-    { cors: [], lifecycle: [], tags: {} },
-  ],
-  "Aliyun.OSS.BucketObject": [
-    { bucket: "audit-bucket", key: "a folder/one.txt", body: "one" },
-    { body: "two", metadata: { by: "audit" } },
-  ],
-  "Aliyun.OSS.BucketPolicy": [
-    {
-      bucket: "audit-bucket",
-      policy: {
-        Version: "1",
-        Statement: [
-          {
-            Effect: "Allow",
-            Principal: ["123456"],
-            Action: "oss:GetObject",
-            Resource: "acs:oss:*:123456:audit-bucket/*",
-          },
-        ],
-      },
-    },
-    {},
-  ],
-};
-const bucket = { bucketName: "audit-bucket" };
-const object = { key: "a folder/one+two.txt" };
-const versioned = { ...object, versionId: "CAEQ/1+2=" };
-/** Every binding: what it is bound to, and the requests to send. */
-const BINDINGS = {
-  "Aliyun.FC.InvokeFunction": [[inFunction], [{ payload: "{}" }, { invocationType: "Async" }]],
-  "Aliyun.OSS.GetObject": [[bucket], [{ ...object, range: "bytes=0-1" }, versioned]],
-  "Aliyun.OSS.HeadObject": [[bucket], [object, versioned]],
-  "Aliyun.OSS.PutObject": [
-    [bucket],
-    [{ ...object, body: "text", contentType: "text/plain", forbidOverwrite: true }],
-  ],
-  "Aliyun.OSS.DeleteObject": [[bucket], [object, versioned]],
-  "Aliyun.OSS.DeleteObjects": [[bucket], [{ keys: ["one", "two"] }]],
-  "Aliyun.OSS.ListObjectsV2": [[bucket], [{ prefix: "a folder/", maxKeys: 5 }]],
-  "Aliyun.OSS.CopyObject": [
-    [bucket, { bucketName: "audit-copy" }],
-    [{ ...object, sourceKey: object.key, sourceVersionId: versioned.versionId }],
-  ],
-  "Aliyun.OSS.PresignGetObject": [[bucket], [object, versioned]],
-  "Aliyun.OSS.PresignPutObject": [[bucket], [{ ...object, contentType: "text/plain" }]],
-};
-/** The method of a URL that a binding signs and does not call. */
-const PRESIGNED = { "Aliyun.OSS.PresignGetObject": "GET", "Aliyun.OSS.PresignPutObject": "PUT" };
-
 /** @param {string} url @param {RequestInit} init @returns {Promise<Omit<Captured, "from" | "region" | "account">>} */
 async function onWire(url, init) {
   const { protocol, host, pathname, search } = new URL(url);
@@ -206,15 +114,17 @@ async function onWire(url, init) {
 }
 
 /**
- * Send every operation the package has, from two regions.
+ * Send every operation the package has, from two regions. The scenarios are in
+ * scenarios.mjs, and `from` is the name of the one that sent a request.
  * @param {any} root The built package.
- * @param {{ service: string, action: string }[]} calls The RPC operations in src/. They all
+ * @param {{ service: string, action: string }[]} calls The RPC operations in src/, once each. They all
  *   look the same on the wire, so each is sent through the client itself.
  * @returns {Promise<{ requests: Captured[], problems: string[] }>}
  */
 export async function captureRequests(root, calls) {
   const requests = [];
   const problems = [];
+  const environmentOf = (context) => Context.get(context, root.AliyunEnvironment);
   const original = globalThis.fetch;
   for (const { region, accessKeyId, secret, token, accountId } of PLACES) {
     const cloud = fakeCloud(region);
@@ -249,26 +159,34 @@ export async function captureRequests(root, calls) {
         );
       };
       const registry = context.mapUnsafe;
+      // A client that does not know its account asks before its first FC request. There
+      // is one for the ambient region and one for each region that is named.
+      yield* attempt(
+        "the account of the caller",
+        Effect.forEach([undefined, region], (where) =>
+          Effect.flatMap(environmentOf(context)(where), (client) => client.accountId),
+        ),
+      );
       for (const { service, action } of calls)
         yield* attempt(
           `${service} ${action}`,
           Effect.gen(function* () {
-            const client = yield* Context.get(context, root.AliyunEnvironment)();
-            yield* client.rpc(service, action, { Id: "audit id", Text: "a+b=c&d*~" }, z.unknown());
+            const client = yield* environmentOf(context)();
+            yield* client.rpc(service, action, RPC.params, z.unknown());
           }),
         );
-      for (const [id, [first, change]] of Object.entries(RESOURCES)) {
+      for (const [id, { create, update }] of Object.entries(RESOURCES)) {
         const provider = registry.get(id);
         const same = { id: "Audit", instanceId: "audit", bindings: [] };
-        const second = { ...first, ...change };
+        const second = { ...create, ...update };
         yield* attempt(
           id,
           Effect.gen(function* () {
-            const made = yield* provider.reconcile({ ...same, news: first });
+            const made = yield* provider.reconcile({ ...same, news: create });
             const output = yield* provider.reconcile({
               ...same,
               news: second,
-              olds: first,
+              olds: create,
               output: made,
             });
             yield* provider.read({ ...same, olds: second, output });
@@ -276,23 +194,19 @@ export async function captureRequests(root, calls) {
           }),
         );
       }
-      for (const [id, [targets, sent]] of Object.entries(BINDINGS))
-        for (const request of sent)
-          yield* attempt(
-            id,
-            Effect.gen(function* () {
-              if (id === "Aliyun.OSS.GetObject" || id === "Aliyun.OSS.HeadObject")
-                yield* put(registry, targets[0], request.key);
-              const call = yield* registry.get(id)(...targets, { versioned: true });
-              const result = yield* call(request);
-              const method = PRESIGNED[id];
-              const headers = request.contentType && { "content-type": request.contentType };
-              if (method) keep(yield* Effect.promise(() => onWire(result, { method, headers })));
-            }),
-          );
+      for (const [name, { to, request, sends, headers, presigned }] of Object.entries(CALLS))
+        yield* attempt(
+          name,
+          Effect.gen(function* () {
+            const call = yield* registry.get(bindingOf(name))(...to, { versioned: true });
+            const result = yield* call(request);
+            const [, method] = sends.split(" ");
+            if (presigned) keep(yield* Effect.promise(() => onWire(result, { method, headers })));
+          }),
+        );
       for (const id of registry.keys())
-        if (/^Aliyun\.(?:FC|OSS)\./.test(id) && !RESOURCES[id] && !BINDINGS[id])
-          problems.push(`scripts/lib/capture.mjs does not send the requests of ${id}`);
+        if (/^Aliyun\.(?:FC|OSS)\./.test(id) && !RESOURCES[id] && !CALLS[id])
+          problems.push(`scripts/lib/scenarios.mjs has no scenario for ${id}`);
     });
     try {
       await Effect.runPromise(Effect.scoped(program));
@@ -302,7 +216,3 @@ export async function captureRequests(root, calls) {
   }
   return { requests, problems };
 }
-const put = (registry, target, key) =>
-  registry
-    .get("Aliyun.OSS.PutObject")(target)
-    .pipe(Effect.flatMap((call) => call({ key, body: "text" })));

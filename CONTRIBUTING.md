@@ -20,12 +20,13 @@ Both audits run the built package, and treat anything they cannot read as a prob
 - a resource or binding is missing from one of the three, or from `package.json#exports`;
 - a resource has no `read`, `reconcile` or `delete`, or no active test with an `expect` uses it;
 - a binding has no `<Name>Http.ts` layer, or no active test in `describe("<Name>")`;
-- a binding asks for a wildcard action or for more than the resource it is bound to. The audit binds each one to a stand-in host with every combination of its options and checks the statements the host gets;
+- a binding asks for a wildcard action or for more than the resource it is bound to. The audit binds each one to a stand-in host and checks the statements the host gets. It does so without options, with an empty object, and with every combination of options that are missing, `undefined`, `false`, `true` or the text `"false"`;
+- an option of a binding does something without being `true`. Compare it with `=== true`, so that `"false"` from an environment variable grants nothing;
 - a grant is not written as plain literals in the `<Name>Http.ts` file, even when its value would be fine. For an API without a resource, put `// audit:service-scoped <reason>` on the line above the grant.
 
-`pnpm run audit:protocol` replaces `fetch`, lets the package send every operation it has, and compares host, API version, method, path and signature of each request with the documentation. It also fails on an operation whose name is not a plain literal, one that no request covers, a relative import without `.js`, `any` in an exported signature, a subpath without built code and types, or a new runtime dependency.
+`pnpm run audit:protocol` replaces `fetch`, lets the package send every operation it has, and compares host, API version, method, path and signature of each request with the documentation. Every call of a binding must send exactly the one request that `scripts/lib/scenarios.mjs` writes down for it, with its operation, method, bucket, path, query, headers and body. Every FC and OSS resource must send the operations listed there and no others. The audit also fails on an operation whose name is not a plain literal, one that no request covers, a relative import without `.js`, `any` in an exported signature, a subpath without built code and types, or a new runtime dependency.
 
-The documentation is in `scripts/lib/official.mjs` and the signature check in `scripts/lib/wire.mjs`. The mock account uses the same two files. They share no code with `src/`, so never copy a value from there. When you call a new API, take its row from the official metadata linked in the file, and add a scenario to `scripts/lib/capture.mjs` if it belongs to FC or OSS.
+The documentation is in `scripts/lib/official.mjs` and the signature check in `scripts/lib/wire.mjs`. The mock account uses the same two files. They share no code with `src/`, so never copy a value from there. When you call a new API, take its row from the official metadata linked in the file, and add a scenario to `scripts/lib/scenarios.mjs` if it belongs to FC or OSS. Write the expected request from the documentation of the operation, not from what the audit reports.
 
 `test/audit-gates.test.ts` breaks a copy of the repository in one way at a time and runs the real commands on it. Add a case when you add a rule.
 

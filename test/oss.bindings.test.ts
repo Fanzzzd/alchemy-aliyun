@@ -272,6 +272,14 @@ describe("versioned", () => {
   const contentOf = new Map(
     ["old", "new"].map((s) => [createHash("md5").update(s).digest("hex"), s]),
   );
+  it.each(Object.keys(operations))("takes no text for the versioned option of %s", (name) =>
+    inCloud(async (w) => {
+      const { action, run } = operations[name];
+      const versioned = "false" as unknown as boolean;
+      await deployApp(w, (b) => run(b.uploads, { versioned }));
+      expect(w.grantsOf("app").flatMap((s) => s.Action)).not.toContain(action);
+    })(),
+  );
   it.each(Object.keys(operations))("lets %s name a version only when asked", (name) =>
     inCloud(async (w) => {
       const { action, run } = operations[name];

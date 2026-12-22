@@ -171,7 +171,7 @@ No binding grants a permission on object tags. A `CopyObject` from an object tha
 
 What a binding does depends on its host:
 
-- **`FC.Function` and `RAM.Role`:** the statements go into one custom policy on the role. `ramRole` or `role` on a function names an existing role to use. No access key is created. When a function moves to another role, the new role gets a policy of its own before the function switches, and the old one is removed after. If the switch fails, the new permissions are taken back.
+- **`FC.Function` and `RAM.Role`:** the statements go into one custom policy on the role. `ramRole` or `role` on a function names an existing role to use. No access key is created. When a function moves to another role, the new role gets a policy of its own before the function switches, and the old one is removed after. If the function cannot be updated, the role goes back to the permissions it had, also when the function keeps its role. If a server error leaves open whether the update happened, a function that keeps its role keeps both sets of permissions until the next deployment.
 - **A host of another cloud**, such as a Cloudflare Worker: Alchemy creates a RAM role with the statements, and a RAM user that may only assume this role. The host gets the user's access key as `ALCHEMY_ALIYUN_*` variables and exchanges it for a session of one hour.
 - **No host:** nothing is created, and calls use `AliyunEnvironment` or the `ALIBABA_CLOUD_*` variables.
 
@@ -222,7 +222,7 @@ export const report = Effect.gen(function* () {
 export const remove = teardown();
 ```
 
-`bootstrap` and `autoBootstrap` leave a record in the bucket, `__alchemy_aliyun_store__.json`, that names the bucket, the prefix and the format. `teardown` deletes nothing unless this record is there, every object is state in a format it knows, and no deployment holds a mutex or a lease. That also protects an empty bucket that belongs to someone else. For a state bucket without a record, run `bootstrap` once. `teardown({ force: true })` skips the checks and deletes **every object in the bucket**.
+`bootstrap` and `autoBootstrap` leave a record in the bucket, `__alchemy_aliyun_store__.json`, that names the bucket, the prefix and the format. `teardown` deletes nothing unless this record is there, every object is state in a format it knows, and no deployment holds a mutex or a lease. That also protects an empty bucket that belongs to someone else. For a state bucket without a record, run `bootstrap` once. `teardown({ force: true })` skips the checks and deletes **every object in the bucket**. Only the value `true` does that, not text such as `"false"`.
 
 ## Minimal RAM permissions
 

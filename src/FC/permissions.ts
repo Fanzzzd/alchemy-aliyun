@@ -1,11 +1,12 @@
 import { type Cause, Effect, Exit } from "effect";
-import { isRejection, type AliyunError } from "../Errors.js";
+import { checked, isRejection, type AliyunError } from "../Errors.js";
 import type { Client } from "../Protocol/client.js";
 import {
-  boundStatements,
   grantBound,
   putRole,
+  readBound,
   removeRole,
+  restoreBound,
   revokeBound,
   trustServices,
   type BoundPolicy,
@@ -64,8 +65,14 @@ export const removePermissions = Effect.fn(function* (
  * role finds a policy of its own there. The old role and its policy stay as
  * they are until the caller removes them.
  *
- * When `write` fails, everything staged for it is taken back, unless the
- * function runs with it after all.
+ * When something fails, the staged permissions are taken back unless the
+ * function may run with them. How to tell depends on the role:
+ *
+ * - a function that did not have the role before runs with the new permissions
+ *   exactly when it has the role now;
+ * - a function that had the role all along looks the same either way, so only
+ *   the failure decides. A request that was refused, or never sent, changed
+ *   nothing, and the policy goes back to what it was, or away if it is new.
  */
 export const withPermissions = Effect.fn(function* <A, R>(
   c: Client,
@@ -77,43 +84,39 @@ export const withPermissions = Effect.fn(function* <A, R>(
     write: Effect.Effect<unknown, AliyunError, R>;
     /** Wait for the function to be ready. */
     settle: Effect.Effect<A, AliyunError, R>;
+    /** Whether `write` changes a function that is there already. */
+    exists: boolean;
     /** ARN of the role the live function has, if any. */
     liveRole: Effect.Effect<string | undefined, AliyunError, R>;
   },
 ) {
-  const { next, previous, statements, write, settle, liveRole } = options;
-  if (previous?.policyName === next.policyName) {
-    if (next.managedRole) yield* putManagedRole(c, next.roleName);
-    const before = yield* boundStatements(c, next.policyName);
-    const both = [...before, ...statements];
-    // Two full policies may not fit into one. The new version then comes first.
-    const fits =
-      Buffer.byteLength(JSON.stringify(policyFromStatements(both))) <= MAX_POLICY_DOCUMENT_BYTES;
-    const restore = compensate(
-      `the change to RAM policy ${next.policyName}`,
-      before.length ? grantBound(c, next, before) : revokeBound(c, next),
+  const { next, previous, statements, write, settle, exists, liveRole } = options;
+  const hasRole = liveRole.pipe(
+    Effect.map((arn) => arn?.toLowerCase() === next.roleArn.toLowerCase()),
+  );
+  const hadRole = previous?.policyName === next.policyName || (exists && (yield* hasRole));
+  const before = yield* readBound(c, next);
+
+  const takeBack = (mayHaveArrived: boolean) =>
+    compensate(
+      `the permissions staged on RAM role ${next.roleName}`,
+      Effect.gen(function* () {
+        if (hadRole) {
+          if (!mayHaveArrived) yield* restoreBound(c, next, before);
+        } else if (!(yield* hasRole)) yield* removePermissions(c, next, previous?.roleName);
+      }),
     );
-    yield* grantBound(c, next, fits ? both : statements).pipe(whenFailed(() => restore));
-    // Without an answer the new version may be live, and it needs its permissions.
-    yield* write.pipe(whenFailed((cause) => (rejected(cause) ? restore : Effect.void)));
-    const result = yield* settle;
-    yield* grantBound(c, next, statements);
-    return result;
-  }
-  const stage = Effect.gen(function* () {
+  const old = (hadRole && before?.statements) || [];
+  const both = [...old, ...statements];
+  // Two full policies may not fit into one. The new version then comes first.
+  const union = yield* checked(() => policyFromStatements(both));
+  const fits = Buffer.byteLength(JSON.stringify(union)) <= MAX_POLICY_DOCUMENT_BYTES;
+  yield* Effect.gen(function* () {
     if (next.managedRole) yield* putManagedRole(c, next.roleName);
-    yield* grantBound(c, next, statements);
-  });
-  const discard = compensate(
-    `the permissions staged on RAM role ${next.roleName}`,
-    Effect.gen(function* () {
-      const inUse = (yield* liveRole)?.toLowerCase() === next.roleArn.toLowerCase();
-      if (!inUse) yield* removePermissions(c, next, previous?.roleName);
-    }),
-  );
-  return yield* stage.pipe(
-    Effect.andThen(write),
-    Effect.andThen(settle),
-    whenFailed(() => discard),
-  );
+    yield* grantBound(c, next, fits ? both : statements);
+  }).pipe(whenFailed(() => takeBack(false)));
+  yield* write.pipe(whenFailed((cause) => takeBack(!rejected(cause))));
+  const result = yield* settle.pipe(whenFailed(() => takeBack(true)));
+  if (old.length) yield* grantBound(c, next, statements);
+  return result;
 });

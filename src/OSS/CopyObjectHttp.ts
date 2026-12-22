@@ -24,8 +24,9 @@ export const CopyObjectHttp = Layer.effect(
     return Effect.fn(function* (
       source: BucketTarget,
       destination: BucketTarget,
-      { versioned = false }: CopyObjectOptions = {},
+      options: CopyObjectOptions = {},
     ) {
+      const versioned = options.versioned === true;
       const from = yield* locate(source);
       const to = yield* locate(destination);
       const resolve = yield* AliyunBindings.makeClientResolver;

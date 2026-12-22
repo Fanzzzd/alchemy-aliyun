@@ -308,6 +308,7 @@ export const functionProvider = provider(Function, (client) => ({
             statements,
             write,
             settle,
+            exists: live !== undefined,
             liveRole: liveRole(c, name),
           })
         : Effect.andThen(write, settle);

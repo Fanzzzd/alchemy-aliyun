@@ -158,6 +158,26 @@ describe("teardown", () => {
       expect(w.cloud.buckets.size).toBe(0);
     }),
   );
+  it.each<unknown>(["false", "true", "0", 1, {}])(
+    "takes %j as force for no more than a missing force",
+    (value) =>
+      inCloud(async (w) => {
+        const force = value as boolean;
+        // Not a state bucket at all.
+        makeBucket(w, { "private.csv": "name,salary" });
+        await refuses(w, /Nothing records/, { force });
+        // A state bucket with somebody's file in it.
+        w.cloud.buckets.clear();
+        await run(w, bootstrap());
+        objectsOf(w).set("private.csv", "name,salary");
+        await refuses(w, /holds private\.csv/, { force });
+        // Bootstrap keeps the settings of the bucket.
+        const config = w.cloud.buckets.get(NAME)?.config;
+        config?.delete("publicAccessBlock");
+        expect((await run(w, bootstrap({ force }))).status).toBe("adopted");
+        expect(config?.has("publicAccessBlock")).toBe(false);
+      })(),
+  );
   it(
     "refuses a bucket that only has Alchemy's format file",
     inCloud(async (w) => {
@@ -295,6 +315,14 @@ describe("teardown", () => {
       expect([...objectsOf(w).keys()]).toEqual([RECORD]);
       bucket?.versions.clear();
       expect(await run(w, teardown())).toEqual({ deleted: ["oss://" + NAME] });
+    }),
+  );
+  it(
+    "makes no bucket for an autoBootstrap that is not true",
+    inCloud(async (w) => {
+      const autoBootstrap = "false" as unknown as boolean;
+      await expect(deployStack(w, { autoBootstrap })).rejects.toThrow(/NoSuchBucket/);
+      expect(w.cloud.buckets.size).toBe(0);
     }),
   );
   it(

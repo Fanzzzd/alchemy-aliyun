@@ -72,6 +72,8 @@ const access = z.object({
   PublicAccessBlockConfiguration: z.object({ BlockPublicAccess: z.stringbool() }),
 });
 
+/** Only `true` will do. A caller without types may pass on `"false"` from an environment variable. */
+const isForced = (options: { force?: boolean }) => options.force === true;
 const locate = Effect.fn(function* (options: StateBucketOptions) {
   const c = yield* (yield* AliyunEnvironment)(options.region);
   const location: StateBucketLocation = {
@@ -104,6 +106,7 @@ export const bootstrapStateBucket = Effect.fn("Aliyun.Alchemist.bootstrapStateBu
     force?: boolean;
   } = {},
 ) {
+  const force = isForced(options);
   const { c, location } = yield* locate(options);
   const { bucketName, prefix } = location;
   const existing = yield* inspect(c, location);
@@ -111,11 +114,11 @@ export const bootstrapStateBucket = Effect.fn("Aliyun.Alchemist.bootstrapStateBu
     return yield* invalid(
       `State bucket ${bucketName} has versioning, so OSS ignores the create-only writes that lock state. Use another bucket`,
     );
-  if (!existing || options.force) yield* configureBucket(c, bucketName, {}, !existing);
+  if (!existing || force) yield* configureBucket(c, bucketName, {}, !existing);
   yield* verifyConditions(bucketObjects(c, bucketName), prefix || "alchemy");
   yield* claim(c, bucketName, prefix);
   const result: BootstrapResult = {
-    status: !existing ? "created" : options.force ? "redeployed" : "adopted",
+    status: !existing ? "created" : force ? "redeployed" : "adopted",
     store: "oss",
     location,
   };
@@ -164,7 +167,7 @@ const assertOnlyState = Effect.fn(function* (
  *
  * The call deletes nothing unless `bootstrap` or `autoBootstrap` set the bucket
  * up for this prefix, every object in it is state, and no deployment is writing.
- * An empty bucket needs the record of `bootstrap` too. `force` skips those
+ * An empty bucket needs the record of `bootstrap` too. `force: true` skips those
  * checks and empties the bucket. A missing bucket is not an error.
  */
 export const teardownStateBucket = Effect.fn("Aliyun.Alchemist.teardownStateBucket")(function* (
@@ -173,16 +176,17 @@ export const teardownStateBucket = Effect.fn("Aliyun.Alchemist.teardownStateBuck
     force?: boolean;
   } = {},
 ) {
+  const force = isForced(options);
   const { c, location } = yield* locate(options);
   const { bucketName, prefix } = location;
   const result: TeardownResult = { deleted: [] };
   if (!(yield* inspect(c, location))) return result;
-  if (!options.force && !(yield* isOwned(c, bucketName, prefix)))
+  if (!force && !(yield* isOwned(c, bucketName, prefix)))
     return yield* invalid(
       `Nothing records that ${bucketName} is a state bucket${prefix ? " for prefix " + prefix : ""}. Run bootstrap first if it is, or use force to delete everything in the bucket`,
     );
   const keys = yield* c.list(bucketName, "");
-  if (!options.force) yield* assertOnlyState(c, location, keys);
+  if (!force) yield* assertOnlyState(c, location, keys);
   // The record goes last, so a teardown that stops halfway can run again.
   const record = folderOf(prefix) + OWNERSHIP_FILE;
   const state = keys.filter((key) => key !== record);

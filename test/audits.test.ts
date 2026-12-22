@@ -162,12 +162,49 @@ describe("audit:services", () => {
     const evaluated = evaluatedAs("Aliyun.FC.InvokeFunction", statement);
     expect(audit({ evaluated })).toContainEqual(expect.stringMatching(problem));
   });
+  it("evaluates every binding with its options missing, undefined, false, true and text", () => {
+    const optionsOf = (id: string) => {
+      const cases = repository.evaluated[id];
+      return typeof cases === "string" ? cases : cases.map((c) => c.options);
+    };
+    expect(optionsOf("Aliyun.OSS.DeleteObject")).toEqual([
+      {},
+      { versioned: undefined },
+      { versioned: false },
+      { versioned: true },
+      { versioned: "false" },
+      undefined,
+    ]);
+    const both = optionsOf("Aliyun.OSS.GetObject");
+    expect(both).toHaveLength(5 * 5 + 1);
+    expect(both).toContainEqual({ versioned: false, includeListObjects: true });
+    expect(optionsOf("Aliyun.OSS.PutObject")).toEqual([{}]);
+  });
+  it("refuses an option that does something without being true", () => {
+    const { evaluated } = repository;
+    const id = "Aliyun.OSS.DeleteObject";
+    const cases = evaluated[id];
+    if (typeof cases === "string") throw Error(cases);
+    const on = cases.find((c) => c.options?.versioned === true)?.statements ?? [];
+    const problem = `${id} does not treat an option like a missing one when it is not true,`;
+    const auditWith = (changed: (options?: object) => boolean) =>
+      audit({
+        evaluated: {
+          ...evaluated,
+          [id]: cases.map((c) => (changed(c.options) ? { ...c, statements: on } : c)),
+        },
+      });
+    expect(auditWith((o) => o !== undefined && Object.values(o).includes(false))).toEqual([
+      problem + " with versioned: false",
+    ]);
+    expect(auditWith((o) => o === undefined)).toEqual([problem + " without options"]);
+  });
   it("refuses a grant in the source that no option asks for", () => {
     const { evaluated } = repository;
     const id = "Aliyun.OSS.GetObject";
     const cases = evaluated[id];
     if (typeof cases === "string") throw Error(cases);
-    const unused = cases.filter((c) => !c.options.includes("versioned"));
+    const unused = cases.filter((c) => c.options?.versioned !== true);
     expect(audit({ evaluated: { ...evaluated, [id]: unused } })).toEqual([
       "src/OSS/GetObjectHttp.ts grants oss:GetObjectVersion, which Aliyun.OSS.GetObject never asks for",
     ]);
@@ -347,8 +384,60 @@ describe("audit:protocol", () => {
     const rest = requests.filter((r) => r.headers["x-acs-action"] !== "DeleteAlias");
     expect(audit({ captured: { problems: ["x could not be run"], requests: rest } })).toEqual([
       "x could not be run",
+      "Aliyun.FC.Alias in cn-hongkong does not send DeleteAlias DELETE /2023-03-30/functions/audit/aliases/live",
+      "Aliyun.FC.Alias in ap-southeast-1 does not send DeleteAlias DELETE /2023-03-30/functions/audit/aliases/live",
       expect.stringMatching(/^src\/FC\/Alias\.ts:\d+ sends DeleteAlias, which was not captured$/),
     ]);
+  });
+  it("wants one request from every call of a binding, in every region", () => {
+    const { requests } = repository.captured;
+    const from = "Aliyun.OSS.HeadObject of a version";
+    const own = requests.filter((r) => r.from === from);
+    const audited = (sent: Request[]) => audit({ captured: { problems: [], requests: sent } });
+    expect(audited(requests.filter((r) => r.from !== from))).toEqual([
+      from + " in cn-hongkong sends this many requests: 0, documented as 1",
+      from + " in ap-southeast-1 sends this many requests: 0, documented as 1",
+    ]);
+    expect(audited([...requests, own[0]])).toEqual([
+      from + " in cn-hongkong sends this many requests: 2, documented as 1",
+    ]);
+  });
+  it.each<[string, (r: Request) => Partial<Request>, string]>([
+    [
+      "Aliyun.OSS.GetObject",
+      () => ({ method: "HEAD" }),
+      "HeadObject HEAD /a%20folder/one%2Btwo.txt, documented as GetObject GET /a%20folder/one%2Btwo.txt",
+    ],
+    [
+      "Aliyun.OSS.HeadObject",
+      () => ({ path: "/a%20folder/one+two.txt" }),
+      "HeadObject HEAD /a%20folder/one+two.txt, documented as HeadObject HEAD /a%20folder/one%2Btwo.txt",
+    ],
+    [
+      "Aliyun.OSS.DeleteObject of a version",
+      () => ({ search: "" }),
+      "DeleteObject DELETE /a%20folder/one%2Btwo.txt, documented as DeleteObject DELETE /a%20folder/one%2Btwo.txt?versionId=CAEQ%2F1%2B2%3D",
+    ],
+    [
+      "Aliyun.OSS.CopyObject",
+      (r) => ({ headers: { ...r.headers, "x-oss-copy-source": "/audit-bucket/other.txt" } }),
+      'the headers [["x-oss-copy-source","/audit-bucket/other.txt"]], documented as [["x-oss-copy-source","/audit-bucket/a%20folder/one%2Btwo.txt"]]',
+    ],
+    [
+      "Aliyun.OSS.CopyObject",
+      () => ({ host: "audit-bucket.oss-cn-hongkong.aliyuncs.com" }),
+      "to the bucket audit-bucket, documented as audit-copy",
+    ],
+    ["Aliyun.OSS.PutObject", () => ({ body: new Uint8Array() }), "the body , documented as text"],
+    [
+      "ram GetRole",
+      (r) => ({ headers: { ...r.headers, "x-acs-action": "GetUser" } }),
+      "GetUser POST /?Format=JSON, documented as GetRole POST /?Format=JSON",
+    ],
+  ])("wants the documented request of %s", (from, alter, problem) => {
+    expect(audit({ captured: resend(from, alter) })).toContain(
+      `${from} in cn-hongkong sends ${problem}`,
+    );
   });
   it.each([
     ['c.rpc("ram", name, {}, z.unknown())', "sends an operation this audit cannot read"],
