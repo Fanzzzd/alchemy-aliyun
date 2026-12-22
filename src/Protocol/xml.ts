@@ -20,6 +20,8 @@ const parser = new XMLParser({
   parseTagValue: false,
   trimValues: false,
   ignoreAttributes: true,
+  // Without this, a numeric reference such as &#13; stays as it is.
+  htmlEntities: true,
 });
 export function parseXml(text: string): unknown {
   if (/<!DOCTYPE|<!ENTITY/i.test(text) || XMLValidator.validate(text) !== true)
@@ -28,7 +30,7 @@ export function parseXml(text: string): unknown {
 }
 export function decode<T>(schema: z.ZodType<T>, text: string, xml = false) {
   return Effect.try({
-    try: () => schema.parse(xml ? parseXml(text) : text ? JSON.parse(text) : {}),
+    try: () => schema.parse(!text ? {} : xml ? parseXml(text) : JSON.parse(text)),
     catch: () => invalid("Malformed Aliyun " + (xml ? "XML" : "JSON") + " response"),
   });
 }

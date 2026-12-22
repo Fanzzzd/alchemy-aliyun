@@ -22,7 +22,13 @@
 import { existsSync } from "node:fs";
 import { posix, resolve } from "node:path";
 import { captureRequests, identify, REGIONS } from "./lib/capture.mjs";
-import { hostsOf, OPERATIONS, ossOperation, protocolProblems } from "./lib/official.mjs";
+import {
+  hostsOf,
+  OPERATIONS,
+  operationOf,
+  ossOperation,
+  protocolProblems,
+} from "./lib/official.mjs";
 import {
   importBuilt,
   lineOf,
@@ -33,8 +39,8 @@ import {
   withoutComments,
 } from "./lib/repository.mjs";
 import { bare, keyOf, lineAt, parse, pathOf, stringOf, walk } from "./lib/syntax.mjs";
-import { BUCKET, CALLS, RESOURCES, RPC } from "./lib/scenarios.mjs";
-import { verifyAcs3, verifyOss4 } from "./lib/wire.mjs";
+import { BUCKET, CALLS, RESOURCES, RPC, SECRETS } from "./lib/scenarios.mjs";
+import { unpackLz4, verifyAcs3, verifyMns, verifyOss4, verifySls } from "./lib/wire.mjs";
 
 const DEPENDENCIES = ["fast-xml-parser", "zod"];
 const REGION = "cn-hongkong";
@@ -42,10 +48,29 @@ const ACCOUNT = "123456";
 const SPECIFIER = /\b(?:from|import)\s*\(?\s*["'](\.[^"']*)["']/g;
 const CLIENT = "src/Protocol/client.ts";
 /** Methods of the client that send an operation, and where its name is among the arguments. */
-const SENDERS = { rpc: 1, fc: 0, fcRaw: 0 };
+const SENDERS = { rpc: 1, fc: 0, fcRaw: 0, mns: 0, sls: 0 };
+/** Services whose requests are more than a name and parameters. capture.mjs has scenarios for them. */
+const REST = new Set(["fc", "mns", "sls"]);
+/** Services with a working copy, so that a scenario can take each of their operations through it. */
+const EMULATED = new Set(["kms", "cas", "cr"]);
 /** Objects with a field of the same name that is not a method of the client. */
 const NOT_CLIENTS = new Set(["endpointHost", "version"]);
-const SIGNERS = new Set(["signAcs3Request", "signOss4Request", "presignOss4Url"]);
+const SIGNERS = new Set([
+  "signAcs3Request",
+  "signMnsRequest",
+  "signOss4Request",
+  "signSlsRequest",
+  "presignOss4Url",
+]);
+/** What to call a host with, for services that need more than the region. */
+const HOST_ARGUMENTS = {
+  fc: [[ACCOUNT, REGION]],
+  mns: [
+    [ACCOUNT, REGION],
+    [ACCOUNT, REGION, true],
+  ],
+  sls: [[REGION], [REGION, "audit"]],
+};
 
 function importProblems(files) {
   const problems = [];
@@ -67,11 +92,14 @@ function hostProblems(files, endpointHost) {
   for (const [service, build] of Object.entries(endpointHost)) {
     if (!new RegExp(`\\*/\\s*\\n\\s*${service}: \\(`).test(region))
       problems.push(`src/Region.ts: the ${service} host has no doc comment`);
-    const host = service === "fc" ? build(ACCOUNT, REGION) : build(REGION);
     const hosts = hostsOf(service, REGION, ACCOUNT);
-    if (!hosts) problems.push(`${service} (${host}) is not in scripts/lib/official.mjs`);
-    else if (!hosts.includes(host))
-      problems.push(`src/Region.ts: ${service} is ${host}, documented as ${hosts.join(" or ")}`);
+    for (const given of HOST_ARGUMENTS[service] ?? [[REGION]]) {
+      const host = build(...given);
+      if (!hosts) problems.push(`${service} (${host}) is not in scripts/lib/official.mjs`);
+      // The project of a request to Log Service is one label in front of the host.
+      else if (!hosts.includes(service === "sls" ? host.replace(/^audit\./, "") : host))
+        problems.push(`src/Region.ts: ${service} is ${host}, documented as ${hosts.join(" or ")}`);
+    }
   }
   return problems;
 }
@@ -108,7 +136,7 @@ export function operationsIn(files) {
         const name = sender || (member?.type === "MemberExpression" && member.property.name);
         if (!Object.hasOwn(SENDERS, name) || NOT_CLIENTS.has(owner[0])) return;
         const position = SENDERS[name];
-        const services = position ? choices(node.arguments[0]) : ["fc"];
+        const services = position ? choices(node.arguments[0]) : [name === "fcRaw" ? "fc" : name];
         const actions = choices(node.arguments[position]);
         if (!services || !actions)
           return void problems.push(`${at} sends an operation this audit cannot read`);
@@ -147,15 +175,23 @@ const readOss = (request) =>
     query: new URLSearchParams(request.search),
     headers: request.headers,
   });
+/** Whether a request is for OSS, whose requests do not say so. */
+const isOss = (headers) =>
+  !headers["x-acs-action"] && !headers["x-mns-version"] && !headers["x-log-apiversion"];
 /** What is wrong with a captured request, whatever it is for. */
 function requestProblems(request) {
   const { from, protocol, host, path, headers, region, account } = request;
   const where = `${from} in ${region}`;
   const problems = [];
   if (protocol !== "https:") problems.push(`${where} is sent over ${protocol}`);
-  if (headers["x-acs-action"]) {
+  if (!isOss(headers)) {
     problems.push(...protocolProblems(request, { region, account }));
-    const { error } = verifyAcs3(request, identify);
+    const verify = headers["x-mns-version"]
+      ? verifyMns
+      : headers["x-log-apiversion"]
+        ? verifySls
+        : verifyAcs3;
+    const { error } = verify(request, identify);
     if (error) problems.push(`${where} is not signed as documented: ${error}`);
     return problems;
   }
@@ -178,27 +214,41 @@ function requestProblems(request) {
 const SIGNATURE =
   /^x-oss-(?:additional-headers|credential|date|security-token|signature|signature-version)=/;
 const TRANSPORT =
-  /^(?:authorization|b3|host|traceparent|x-acs-.+|x-oss-(?:content-sha256|date|security-token))$/;
+  /^(?:authorization|b3|date|host|security-token|traceparent|x-acs-.+|x-log-(?:apiversion|bodyrawsize|signaturemethod)|x-mns-version|x-oss-(?:content-sha256|date|security-token))$/;
 /** A request the way scenarios.mjs writes it down. */
 function written(request) {
-  const { method, path, search, headers } = request;
-  let operation = headers["x-acs-action"];
+  const { method, host, path, search, headers, region } = request;
+  let operation;
   try {
-    operation ??= readOss(request).operation;
+    operation = (isOss(headers) ? readOss(request) : operationOf(request, region)).operation;
   } catch {
     operation = "Unknown";
   }
+  // The other services have one host, or the scenario names the bucket.
+  const where = headers["x-mns-version"] || headers["x-log-apiversion"] ? host : "";
   const query = (search ? search.split("&") : [])
     .filter((parameter) => !SIGNATURE.test(parameter))
     .toSorted()
     .join("&");
-  return `${operation} ${method} ${path}${query && "?" + query}`;
+  return `${operation} ${method} ${where}${path}${query && "?" + query}`;
+}
+const UUID = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g;
+/** The same with its body, whose random IDs show as `{uuid}`. */
+function writtenOut(request) {
+  const body = Buffer.from(request.body).toString("utf8").replaceAll(UUID, "{uuid}");
+  return written(request) + (body && " " + body);
 }
 /** Every header that says what to do, in a fixed order. */
 const meaningOf = (headers) =>
   JSON.stringify(
     Object.entries(headers)
-      .filter(([name, value]) => value !== undefined && !TRANSPORT.test(name))
+      .filter(
+        ([name, value]) =>
+          value !== undefined &&
+          !TRANSPORT.test(name) &&
+          // Log Service signs the digest, so it is part of the signature.
+          !(name === "content-md5" && headers["x-log-apiversion"]),
+      )
       .toSorted(([a], [b]) => (a < b ? -1 : 1)),
   );
 /** Bytes in a form that shows every one of them. */
@@ -206,8 +256,20 @@ const shown = (bytes) =>
   `${bytes.length} bytes "${Buffer.from(bytes)
     .toString("latin1")
     .replaceAll(/[^ !#-[\]-~]/g, (c) => "\\x" + c.charCodeAt(0).toString(16).padStart(2, "0"))}"`;
+/** The logs in a request, or what was sent in their place when nobody can unpack it. */
+const unpacked = ({ body, headers }) => {
+  try {
+    return unpackLz4(body, Number(headers["x-log-bodyrawsize"]));
+  } catch {
+    return body;
+  }
+};
 /** How the requests of one scenario differ from the one that is expected. */
-function callProblems(where, requests, { sends, bucket = BUCKET, headers = {}, body = "" }) {
+function callProblems(
+  where,
+  requests,
+  { sends, bucket = BUCKET, headers = {}, body = "", random, packed },
+) {
   const problems = [];
   const expect = (what, sent, expected) => {
     if (sent !== expected)
@@ -215,12 +277,17 @@ function callProblems(where, requests, { sends, bucket = BUCKET, headers = {}, b
   };
   expect("this many requests: ", requests.length, 1);
   for (const request of requests) {
-    expect("", written(request), sends);
-    if (!request.headers["x-acs-action"]) expect("to the bucket ", bucketOf(request), bucket);
+    expect("", written(request), sends.replace("{region}", request.region));
+    if (isOss(request.headers)) expect("to the bucket ", bucketOf(request), bucket);
     expect("the headers ", meaningOf(request.headers), meaningOf(headers));
     // As bytes, since decoding would drop a byte order mark and repair invalid text.
     const expected = Buffer.from(body, "utf8");
-    if (!expected.equals(request.body)) expect("the body ", shown(request.body), shown(expected));
+    const sent = random
+      ? Buffer.from(Buffer.from(request.body).toString("utf8").replaceAll(UUID, "{uuid}"))
+      : packed
+        ? unpacked(request)
+        : request.body;
+    if (!expected.equals(sent)) expect("the body ", shown(sent), shown(expected));
   }
   return problems;
 }
@@ -237,19 +304,17 @@ function scenarioProblems(captured) {
     }
     for (const [from, expected] of Object.entries(CALLS))
       problems.push(...callProblems(`${from} in ${region}`, sentBy(from), expected));
-    for (const [from, { sends }] of Object.entries(RESOURCES)) {
+    for (const [from, { sends, bodies }] of Object.entries({ ...RESOURCES, ...SECRETS })) {
       const where = `${from} in ${region}`;
       const own = sentBy(from);
-      const sent = new Set(own.map(written));
-      const expected = new Set(sends.map((s) => s.replace("{region}", region)));
+      const sent = new Set(own.map(bodies ? writtenOut : written));
+      const expected = new Set(sends.map((s) => s.replaceAll("{region}", region)));
       for (const request of sent)
         if (!expected.has(request))
           problems.push(`${where} sends ${request}, which is none of its operations`);
       for (const request of expected)
         if (!sent.has(request)) problems.push(`${where} does not send ${request}`);
-      for (const bucket of new Set(
-        own.flatMap((r) => (r.headers["x-acs-action"] ? [] : bucketOf(r))),
-      ))
+      for (const bucket of new Set(own.flatMap((r) => (isOss(r.headers) ? bucketOf(r) : []))))
         if (bucket !== BUCKET) problems.push(`${where} sends to the bucket ${bucket}`);
     }
   }
@@ -276,12 +341,28 @@ export function auditProtocol({ files, declarations, manifest, endpointHost, exi
     ...captured.requests.flatMap(requestProblems),
     ...scenarioProblems(captured.requests),
   ];
-  const sent = new Set(captured.requests.flatMap(({ headers }) => headers["x-acs-action"] ?? []));
+  const operationsOf = (requests) =>
+    new Set(
+      requests.flatMap((request) => {
+        if (isOss(request.headers)) return [];
+        try {
+          const { service, operation } = operationOf(request, request.region);
+          return `${service} ${operation}`;
+        } catch {
+          // requestProblems has said so.
+          return [];
+        }
+      }),
+    );
+  const sent = operationsOf(captured.requests);
+  const inScenarios = operationsOf(captured.requests.filter((r) => r.from.startsWith("Aliyun.")));
   for (const { service, action, at } of operations) {
-    const documented = OPERATIONS.get(action);
-    if (documented?.service !== service)
+    if (!OPERATIONS.has(`${service} ${action}`))
       problems.push(`${at} sends ${action}, which scripts/lib/official.mjs has not for ${service}`);
-    else if (!sent.has(action)) problems.push(`${at} sends ${action}, which was not captured`);
+    else if (!sent.has(`${service} ${action}`))
+      problems.push(`${at} sends ${action}, which was not captured`);
+    else if (EMULATED.has(service) && !inScenarios.has(`${service} ${action}`))
+      problems.push(`${at} sends ${action}, which no scenario in scripts/lib/scenarios.mjs does`);
   }
   // One mistake in the client shows in every request.
   const unique = [...new Set(problems)];
@@ -311,7 +392,7 @@ export async function collect() {
   const files = readTree("src", ".ts");
   const calls = new Map(
     operationsIn(files)
-      .operations.filter(({ service }) => service !== "fc")
+      .operations.filter(({ service }) => !REST.has(service))
       .map((operation) => [`${operation.service} ${operation.action}`, operation]),
   );
   return {

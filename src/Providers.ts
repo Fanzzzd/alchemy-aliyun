@@ -30,6 +30,26 @@ import {
   userPolicyAttachmentProvider,
   userProvider,
 } from "./RAM/index.js";
+import { certificateProvider } from "./CAS/index.js";
+import { bindings as crBindings, namespaceProvider, repositoryProvider } from "./CR/index.js";
+import {
+  bindings as kmsBindings,
+  keyAliasProvider,
+  keyProvider,
+  secretProvider,
+} from "./KMS/index.js";
+import {
+  bindings as mnsBindings,
+  queueProvider,
+  subscriptionProvider,
+  topicProvider,
+} from "./MNS/index.js";
+import {
+  bindings as slsBindings,
+  indexProvider,
+  logstoreProvider,
+  projectProvider,
+} from "./SLS/index.js";
 /** The provider of every resource, and the implementation of every binding. */
 export const resources = Layer.mergeAll(
   bucketProvider,
@@ -57,8 +77,24 @@ export const resources = Layer.mergeAll(
   userGroupProvider,
   groupPolicyAttachmentProvider,
   groupMembershipProvider,
+  keyProvider,
+  keyAliasProvider,
+  secretProvider,
+  queueProvider,
+  topicProvider,
+  subscriptionProvider,
+  projectProvider,
+  logstoreProvider,
+  indexProvider,
+  certificateProvider,
+  namespaceProvider,
+  repositoryProvider,
   ossBindings,
   fcBindings,
+  kmsBindings,
+  mnsBindings,
+  slsBindings,
+  crBindings,
 );
 export const providers = (credentials?: Credentials) =>
   resources.pipe(

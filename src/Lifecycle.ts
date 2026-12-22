@@ -43,6 +43,12 @@ const parents: Record<string, readonly [type: string, attribute: string]> = {
   userName: ["Aliyun.RAM.User", "userName"],
   groupName: ["Aliyun.RAM.Group", "groupName"],
   policyName: ["Aliyun.RAM.Policy", "policyName"],
+  encryptionKeyId: ["Aliyun.KMS.Key", "keyId"],
+  topicName: ["Aliyun.MNS.Topic", "topicName"],
+  endpoint: ["Aliyun.MNS.Queue", "endpoint"],
+  projectName: ["Aliyun.SLS.Project", "projectName"],
+  logstoreName: ["Aliyun.SLS.Logstore", "logstoreName"],
+  namespaceName: ["Aliyun.CR.Namespace", "namespaceName"],
 };
 function newParent(key: PropertyKey, value: unknown) {
   if (!isPropExpr(value) || !isResourceExpr(value.expr) || value.expr.stables !== undefined)
@@ -82,6 +88,23 @@ export function withBindings(
     diffBindings(rows(oldBindings), rows(newBindings)).some((b) => b.action !== "noop")
     ? { action: "update" }
     : diff;
+}
+/**
+ * Alibaba Cloud refuses a second resource of the same name. A replacement that keeps
+ * the name from the props therefore has to wait until the old resource is gone.
+ * `names` are the props that make up the name.
+ */
+export function makingRoom<P extends object>(
+  diff: Diff | void,
+  { olds, news }: { olds: P; news: Input<P> },
+  names: (keyof P)[],
+): Diff | void {
+  const kept = [...names, "region" as keyof P].every((name) => {
+    const next: unknown = Reflect.get(news, name);
+    return isResolved(next) && deepEqual(olds[name], next);
+  });
+  const given = names.every((name) => !absent(olds[name]));
+  return diff?.action === "replace" && kept && given ? { ...diff, deleteFirst: true } : diff;
 }
 export function replacement<P extends object>(
   {

@@ -49,8 +49,8 @@ describe("audit:services", () => {
     expect(audit({ registered: omit(registered, "Aliyun.OSS.GetObject") })).toEqual([
       "src/Providers.ts does not register Aliyun.OSS.GetObject",
     ]);
-    expect(audit({ registered: { ...registered, "Aliyun.MNS.Queue": [] } })).toEqual([
-      "src/Providers.ts registers Aliyun.MNS.Queue, which no service declares",
+    expect(audit({ registered: { ...registered, "Aliyun.NAS.FileSystem": [] } })).toEqual([
+      "src/Providers.ts registers Aliyun.NAS.FileSystem, which no service declares",
     ]);
   });
   it("wants every resource and binding layer exported from the service and the root", () => {
@@ -263,25 +263,61 @@ describe("audit:services", () => {
       }),
     ).toHaveLength(2);
   });
+  it("wants a binding to ask for what its requests need, and for no more", () => {
+    const { files } = repository;
+    const id = "Aliyun.KMS.Decrypt";
+    const path = "src/KMS/DecryptHttp.ts";
+    // Both are named actions on the one key, written out in the source.
+    expect(
+      audit({
+        files: change(files, path, '["kms:Decrypt"]', '["kms:Decrypt", "kms:Encrypt"]'),
+        evaluated: evaluatedAs(id, { Action: ["kms:Decrypt", "kms:Encrypt"] }),
+      }),
+    ).toEqual([id + " asks for kms:Encrypt, which its requests do not need"]);
+    expect(
+      audit({
+        files: change(files, path, '["kms:Decrypt"]', '["kms:Encrypt"]'),
+        evaluated: evaluatedAs(id, { Action: ["kms:Encrypt"] }),
+      }),
+    ).toEqual([
+      id + " asks for kms:Encrypt, which its requests do not need",
+      id + " does not ask for kms:Decrypt, which its requests need",
+    ]);
+  });
+  it.each([
+    ["Aliyun.KMS.GetSecretValue", "acs:kms:*:*:secret/*"],
+    ["Aliyun.KMS.Encrypt", "acs:kms:*:*:alias/audit-target"],
+    ["Aliyun.MNS.SendMessage", "acs:mns:*:*:/queues/audit-target"],
+    ["Aliyun.MNS.PublishMessage", "acs:mns:*:*:/queues/audit-target/messages"],
+    ["Aliyun.SLS.PutLogs", "acs:log:*:*:project/audit-target"],
+    ["Aliyun.SLS.GetLogs", "acs:log:*:*:project/audit-target/logstore/*"],
+    ["Aliyun.CR.GetAuthorizationToken", "acs:cr:*:*:repository/audit-target"],
+    ["Aliyun.CR.GetAuthorizationToken", "acs:kms:*:*:instance/audit-target"],
+  ])("refuses %s on %s, on which RAM does not check it", (id, resource) => {
+    expect(audit({ evaluated: evaluatedAs(id, { Resource: [resource] }) })).toEqual([
+      expect.stringContaining(`${id} asks for `),
+    ]);
+  });
   it("finds a new service directory that is not wired up", () => {
     const files = {
       ...repository.files,
-      "src/MNS/index.ts": 'export const Queue = Resource<Queue>("Aliyun.MNS.Queue");\n',
+      "src/NAS/index.ts":
+        'export const FileSystem = Resource<FileSystem>("Aliyun.NAS.FileSystem");\n',
     };
     expect(audit({ files })).toEqual([
-      'package.json#exports has no "./MNS"',
-      "src/MNS/index.ts does not export Queue",
-      "src/index.ts does not export MNS.Queue",
-      "src/Providers.ts does not register Aliyun.MNS.Queue",
-      "test/ has no active test with an expect that uses MNS.Queue",
+      'package.json#exports has no "./NAS"',
+      "src/NAS/index.ts does not export FileSystem",
+      "src/index.ts does not export NAS.FileSystem",
+      "src/Providers.ts does not register Aliyun.NAS.FileSystem",
+      "test/ has no active test with an expect that uses NAS.FileSystem",
     ]);
-    expect(audit({ files: { ...files, "src/MNS/index.ts": "export const a = 1;" } })).toEqual([
-      "src/MNS declares no resource or binding",
+    expect(audit({ files: { ...files, "src/NAS/index.ts": "export const a = 1;" } })).toEqual([
+      "src/NAS declares no resource or binding",
     ]);
     expect(
-      audit({ files: { ...files, "src/MNS/index.ts": "const Queue = Resource(type);" } }),
+      audit({ files: { ...files, "src/NAS/index.ts": "const FileSystem = Resource(type);" } }),
     ).toContain(
-      "src/MNS/index.ts:1 declares a resource or binding in a form this audit cannot read",
+      "src/NAS/index.ts:1 declares a resource or binding in a form this audit cannot read",
     );
   });
 });
@@ -312,9 +348,9 @@ describe("audit:protocol", () => {
     ).toEqual([
       "src/Region.ts: ram is ram.cn-hongkong.aliyuncs.com, documented as ram.aliyuncs.com",
     ]);
-    expect(audit({ endpointHost: { ...endpointHost, mns: () => "mns.aliyuncs.com" } })).toEqual([
-      "src/Region.ts: the mns host has no doc comment",
-      "mns (mns.aliyuncs.com) is not in scripts/lib/official.mjs",
+    expect(audit({ endpointHost: { ...endpointHost, nas: () => "nas.aliyuncs.com" } })).toEqual([
+      "src/Region.ts: the nas host has no doc comment",
+      "nas (nas.aliyuncs.com) is not in scripts/lib/official.mjs",
     ]);
     expect(
       audit({ files: change(files, "src/Region.ts", /\/\*\* Resource Access.*\*\//, "") }),
@@ -376,6 +412,42 @@ describe("audit:protocol", () => {
       signature("SignatureDoesNotMatch"),
     ],
     [
+      "another version of a message",
+      "Aliyun.MNS.SendMessage",
+      (r) => ({ headers: { ...r.headers, "x-mns-version": "2014-07-08" } }),
+      signature("SignatureDoesNotMatch"),
+    ],
+    [
+      "a queue in another account",
+      "Aliyun.MNS.SendMessage",
+      () => ({ host: "654321.mns.cn-hongkong.aliyuncs.com" }),
+      "documented as",
+    ],
+    [
+      "a receipt handle in percent encoding",
+      "Aliyun.MNS.DeleteMessage",
+      (r) => ({ search: r.search.replaceAll("+", "%2B") }),
+      signature("SignatureDoesNotMatch"),
+    ],
+    [
+      "logs that were changed",
+      "Aliyun.SLS.PutLogs",
+      (r) => ({ body: r.body.toReversed() }),
+      signature("InvalidDigest"),
+    ],
+    [
+      "a wrong size of its logs",
+      "Aliyun.SLS.PutLogs",
+      (r) => ({ headers: { ...r.headers, "x-log-bodyrawsize": String(r.body.length) } }),
+      signature("PostBodyUncompressError"),
+    ],
+    [
+      "another query for logs",
+      "Aliyun.SLS.Project with every property",
+      () => ({ search: "forceDelete=false" }),
+      signature("SignatureDoesNotMatch"),
+    ],
+    [
       "a bucket in the path",
       "Aliyun.OSS.ListObjectsV2",
       () => ({ host: "oss-cn-hongkong.aliyuncs.com" }),
@@ -396,12 +468,28 @@ describe("audit:protocol", () => {
   });
   it("wants every operation that src/ names among the requests", () => {
     const { requests } = repository.captured;
-    const rest = requests.filter((r) => r.headers["x-acs-action"] !== "DeleteAlias");
+    const rest = requests.filter((r) => !/^DELETE .*\/aliases\//.test(r.method + " " + r.path));
     expect(audit({ captured: { problems: ["x could not be run"], requests: rest } })).toEqual([
       "x could not be run",
       "Aliyun.FC.Alias in cn-hongkong does not send DeleteAlias DELETE /2023-03-30/functions/audit/aliases/live",
       "Aliyun.FC.Alias in ap-southeast-1 does not send DeleteAlias DELETE /2023-03-30/functions/audit/aliases/live",
       expect.stringMatching(/^src\/FC\/Alias\.ts:\d+ sends DeleteAlias, which was not captured$/),
+    ]);
+  });
+  it("wants every operation of a service with a copy from a resource or binding", () => {
+    const { requests } = repository.captured;
+    const captured = {
+      problems: [],
+      requests: requests.filter(
+        (r) => r.from === "kms ListSecrets" || r.headers["x-acs-action"] !== "ListSecrets",
+      ),
+    };
+    expect(audit({ captured })).toEqual([
+      expect.stringMatching(/^Aliyun\.Secrets in cn-hongkong does not send ListSecrets /),
+      expect.stringMatching(/^Aliyun\.Secrets in ap-southeast-1 does not send ListSecrets /),
+      expect.stringMatching(
+        /^src\/SecretsProvider\.ts:\d+ sends ListSecrets, which no scenario in scripts\/lib\/scenarios\.mjs does$/,
+      ),
     ]);
   });
   it("wants one request from every call of a binding, in every region", () => {
@@ -464,6 +552,26 @@ describe("audit:protocol", () => {
       `the body ${DELETE_BODY.length + 3} bytes "\\xef\\xbb\\xbf${DELETE_BODY}", documented as ${DELETE_BODY.length} bytes "${DELETE_BODY}"`,
     ],
     [
+      "Aliyun.MNS.ReceiveMessage",
+      () => ({ search: "waitseconds=30" }),
+      "ReceiveMessage GET 123456.mns.cn-hongkong.aliyuncs.com/queues/audit-queue/messages?waitseconds=30, documented as ReceiveMessage GET 123456.mns.cn-hongkong.aliyuncs.com/queues/audit-queue/messages",
+    ],
+    [
+      "Aliyun.MNS.SendMessage from a VPC",
+      () => ({ host: "123456.mns.cn-hongkong.aliyuncs.com" }),
+      "SendMessage POST 123456.mns.cn-hongkong.aliyuncs.com/queues/audit-queue/messages, documented as SendMessage POST 123456.mns.cn-hongkong-internal.aliyuncs.com/queues/audit-queue/messages",
+    ],
+    [
+      "Aliyun.SLS.GetLogs",
+      () => ({ path: "/logstores/other/logs" }),
+      "GetLogsV2 POST audit-project.cn-hongkong.log.aliyuncs.com/logstores/other/logs, documented as GetLogsV2 POST audit-project.cn-hongkong.log.aliyuncs.com/logstores/audit-store/logs",
+    ],
+    [
+      "Aliyun.CR.GetAuthorizationToken",
+      () => ({ body: new TextEncoder().encode("ExpiresInHours=2&InstanceId=cri-audit") }),
+      'the body 37 bytes "ExpiresInHours=2&InstanceId=cri-audit", documented as 37 bytes "ExpiresInHours=1&InstanceId=cri-audit"',
+    ],
+    [
       "Aliyun.OSS.PutObject",
       (r) => ({ body: new Uint8Array([...r.body, 0xff]) }),
       'the body 5 bytes "text\\xff", documented as 4 bytes "text"',
@@ -506,7 +614,7 @@ describe("audit:protocol", () => {
     ]);
     expect(
       audit({
-        manifest: { ...manifest, exports: { ...manifest.exports, "./MNS": "./dist/MNS.js" } },
+        manifest: { ...manifest, exports: { ...manifest.exports, "./NAS": "./dist/NAS.js" } },
       }),
     ).toHaveLength(2);
     expect(

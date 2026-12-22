@@ -14,15 +14,19 @@
 // - every grant in src/ is written out. An action that is not a plain literal, or
 //   a list of grants this audit cannot read, is a problem. So is a grant in the
 //   source that no combination of options asks for, or one that only shows up
-//   when the binding runs.
+//   when the binding runs;
+// - a binding to KMS, Message Service, Log Service or Container Registry asks for the
+//   actions that the requests in scripts/lib/scenarios.mjs need, and for no other.
 //
 // An API that has no resource says so in a comment above its grant:
 // `// audit:service-scoped <why the API has no resource>`.
 //
 // The exports, the registry and the grants come from dist/, so run the build first.
 import { Effect, Layer } from "effect";
-import { evaluateBinding, TARGET } from "./lib/bindings.mjs";
+import { evaluateBinding, PROJECT, TARGET } from "./lib/bindings.mjs";
+import { grantedOn, permissionOf } from "./lib/official.mjs";
 import { exportProblem, importBuilt, main, readManifest, readTree } from "./lib/repository.mjs";
+import * as scenarios from "./lib/scenarios.mjs";
 import {
   activeTests,
   bare,
@@ -44,7 +48,19 @@ const ACTION = /^[a-z][a-z0-9-]*:[A-Z][A-Za-z0-9]+$/;
 /** Text that names one or more actions, also with wildcards. */
 const LIKE_ACTION = /^[a-z*][a-z0-9*-]*:[A-Z*?][A-Za-z0-9*?]*$/;
 /** The target itself, or what is in it, in any account and region. */
-const ON_TARGET = new RegExp(`^acs:[a-z]+:[^:]*:[^:]*:(?:[a-z]+/)?${TARGET}(?:/.*)?$`);
+const ON_TARGET = {
+  oss: new RegExp(`^${TARGET}(?:/.*)?$`),
+  fc: new RegExp(`^functions/${TARGET}(?:/.*)?$`),
+};
+/** Whether `resource` is the one target of a binding, in the form RAM checks `actions` on. */
+function isOnTarget(resource, actions) {
+  const [, service, name] = /^acs:([a-z]+):[^:]*:[^:]*:(.+)$/.exec(resource) ?? [];
+  return actions.every((action) => {
+    if (typeof action !== "string" || action.split(":")[0] !== service) return false;
+    const documented = grantedOn(action, { target: TARGET, project: PROJECT });
+    return documented === undefined ? ON_TARGET[service]?.test(name) : documented === name;
+  });
+}
 const SERVICE_SCOPED = /\/\/ audit:service-scoped \S+/;
 /**
  * The few places that handle actions without granting any: the helper all OSS
@@ -175,6 +191,15 @@ const enabledIn = (options = {}) =>
     .toSorted()
     .join();
 
+/** What the documented requests of a binding need, for the services that `permissionOf` knows. */
+function neededBy(id) {
+  const [, service, name] = ID.exec(id) ?? [];
+  const actions = Object.entries(scenarios.CALLS)
+    .filter(([from]) => scenarios.idOf(from) === id)
+    .map(([, { sends }]) => permissionOf(service.toLowerCase(), sends.split(" ")[0]));
+  return name && !actions.includes(undefined) ? new Set(actions) : undefined;
+}
+
 /** What a binding asked for that it should not have, and what it did not ask for. */
 function evaluationProblems({ id, path }, cases, actions) {
   /** Each problem, and the first call that has it. The simplest calls come first. */
@@ -210,7 +235,7 @@ function evaluationProblems({ id, path }, cases, actions) {
       const everywhere = names.length > 0 && names.every((action) => scoped.has(action));
       if (!resources.length) refuse(`${id} names no resource`);
       for (const resource of resources)
-        if (!everywhere && !(typeof resource === "string" && ON_TARGET.test(resource)))
+        if (!everywhere && !(typeof resource === "string" && isOnTarget(resource, names)))
           refuse(`${id} asks for ${names} on ${JSON.stringify(resource)}`);
     }
   }
@@ -220,6 +245,15 @@ function evaluationProblems({ id, path }, cases, actions) {
     if (!written.has(action)) problems.push(`${id} asks for ${action}, which ${path} does not say`);
   for (const action of written)
     if (!asked.has(action)) problems.push(`${path} grants ${action}, which ${id} never asks for`);
+  const needed = neededBy(id);
+  if (needed) {
+    for (const action of asked)
+      if (!needed.has(action))
+        problems.push(`${id} asks for ${action}, which its requests do not need`);
+    for (const action of needed)
+      if (!asked.has(action))
+        problems.push(`${id} does not ask for ${action}, which its requests need`);
+  }
   return problems;
 }
 

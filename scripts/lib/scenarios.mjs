@@ -8,8 +8,10 @@
 //
 // A request is written as `<Operation> <METHOD> <path>[?<query>]`, the way it is
 // on the wire and with its parameters in alphabetical order. `{region}` stands for
-// the region of the caller.
+// the region of the caller. Requests to Message Service and Log Service have the host in
+// front of the path, since the account, the project and the network are part of it.
 import { createHash } from "node:crypto";
+import { Redacted } from "effect";
 
 export const ACCOUNT = "123456";
 /** Every OSS request goes to this bucket, unless its scenario names another one. */
@@ -24,13 +26,54 @@ export const RPC = {
   body: "Id=audit%20id&Text=a%2Bb%3Dc%26d%2A~",
 };
 
+/**
+ * Parameters as the body of an RPC request has them: in alphabetical order and with every
+ * character encoded that RFC 3986 reserves. `{uuid}` stays, for a random ID.
+ * @param {Record<string, string | number | boolean>} parameters
+ */
+const form = (parameters) =>
+  Object.entries(parameters)
+    .toSorted(([a], [b]) => (a < b ? -1 : 1))
+    .map(
+      ([name, value]) =>
+        `${name}=${encodeURIComponent(value).replaceAll(
+          /[!'()*]/g,
+          (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase(),
+        )}`,
+    )
+    .join("&")
+    .replaceAll("%7Buuid%7D", "{uuid}");
+/** An RPC request with its whole body. @param {string} action @param {Parameters<typeof form>[0]} parameters */
+const rpc = (action, parameters) => `${action} POST /?Format=JSON ${form(parameters)}`;
+
+/** Keys that are there before the first scenario. */
+export const KEY = "key-audit";
+/** The receipt of a message that waits in the queue of the scenarios. */
+export const RECEIPT = "1-ZWNo+/1==";
+const MADE_KEY = "key-{uuid}";
+const QUEUES = `${ACCOUNT}.mns.{region}.aliyuncs.com/queues`;
+const TOPICS = `${ACCOUNT}.mns.{region}.aliyuncs.com/topics`;
+const LOGS = "{region}.log.aliyuncs.com";
+/** @param {string} root @param {string} content */
+const mnsXml = (root, content) =>
+  `<?xml version="1.0" encoding="UTF-8"?><${root} xmlns="http://mns.aliyuncs.com/doc/v1/">${content}</${root}>`;
+/** @param {string} body */
+const pem = (body) => `-----BEGIN CERTIFICATE-----\n${body}\n-----END CERTIFICATE-----\n`;
+const PRIVATE_KEY = "-----BEGIN PRIVATE KEY-----\nbXkga2V5+/==\n-----END PRIVATE KEY-----\n";
+const TOKENS = [...("," + " '\";=()[]{}?@&<>/:\n\t\r")];
+const inInstance = { InstanceId: "cri-audit" };
 const inFunction = { functionName: "audit" };
 const FUNCTION = "/2023-03-30/functions/audit";
 /**
  * Every resource: the properties to create it with and what an update changes.
  * With a read and a delete they send each operation of the resource, and those
- * are the ones in `sends`, in any order and number.
- * @type {Record<string, { create: object, update: object, sends: string[] }>}
+ * are the ones in `sends`, in any order and number. With `bodies` they also say what is in
+ * the body of each, where `{uuid}` stands for a random ID. `update` may have several steps,
+ * and with `revive` the resource is deployed again after its deletion. Text behind the ID
+ * says what is special about a scenario.
+ * @type {Record<string, {
+ *   instanceId?: string, create: object, update: object | object[], revive?: true, bodies?: true, sends: string[],
+ * }>}
  */
 export const RESOURCES = {
   "Aliyun.FC.Function": {
@@ -169,6 +212,341 @@ export const RESOURCES = {
       "DeleteBucketPolicy DELETE /?policy",
     ],
   },
+  "Aliyun.KMS.Key": {
+    create: { description: "one" },
+    update: [{ description: "two & more", enabled: false }, { enabled: true }],
+    revive: true,
+    bodies: true,
+    sends: [
+      rpc("ListKeys", {
+        Filters:
+          '[{"Key":"TagKey","Values":["alchemy:instance"]},{"Key":"TagValue","Values":["audit"]}]',
+        PageNumber: 1,
+        PageSize: 100,
+      }),
+      rpc("CreateKey", {
+        Description: "one",
+        Tags: '[{"TagKey":"alchemy:instance","TagValue":"audit"}]',
+      }),
+      rpc("DescribeKey", { KeyId: MADE_KEY }),
+      rpc("UpdateKeyDescription", { KeyId: MADE_KEY, Description: "two & more" }),
+      rpc("DisableKey", { KeyId: MADE_KEY }),
+      rpc("EnableKey", { KeyId: MADE_KEY }),
+      rpc("ScheduleKeyDeletion", { KeyId: MADE_KEY, PendingWindowInDays: 30 }),
+      rpc("CancelKeyDeletion", { KeyId: MADE_KEY }),
+    ],
+  },
+  "Aliyun.KMS.Key with every property": {
+    // Or it would find the key of the first scenario.
+    instanceId: "audit-full",
+    create: {
+      keySpec: "RSA_2048",
+      keyUsage: "ENCRYPT/DECRYPT",
+      origin: "EXTERNAL",
+      dkmsInstanceId: "kst-audit",
+      pendingWindowInDays: 7,
+    },
+    update: {},
+    bodies: true,
+    sends: [
+      rpc("ListKeys", {
+        Filters:
+          '[{"Key":"TagKey","Values":["alchemy:instance"]},{"Key":"TagValue","Values":["audit-full"]}]',
+        PageNumber: 1,
+        PageSize: 100,
+      }),
+      rpc("CreateKey", {
+        Description: "",
+        KeySpec: "RSA_2048",
+        KeyUsage: "ENCRYPT/DECRYPT",
+        Origin: "EXTERNAL",
+        DKMSInstanceId: "kst-audit",
+        Tags: '[{"TagKey":"alchemy:instance","TagValue":"audit-full"}]',
+      }),
+      rpc("DescribeKey", { KeyId: MADE_KEY }),
+      rpc("ScheduleKeyDeletion", { KeyId: MADE_KEY, PendingWindowInDays: 7 }),
+    ],
+  },
+  "Aliyun.KMS.Alias": {
+    create: { aliasName: "alias/audit", keyId: KEY },
+    update: { keyId: "key-other" },
+    bodies: true,
+    sends: [
+      rpc("ListAliases", { PageNumber: 1, PageSize: 100 }),
+      rpc("CreateAlias", { AliasName: "alias/audit", KeyId: KEY }),
+      rpc("UpdateAlias", { AliasName: "alias/audit", KeyId: "key-other" }),
+      rpc("DeleteAlias", { AliasName: "alias/audit" }),
+    ],
+  },
+  "Aliyun.KMS.Secret": {
+    create: { secretName: "audit/one", secretData: Redacted.make("a+b=c&d") },
+    update: [{ secretData: Redacted.make("new") }, { description: "two" }],
+    revive: true,
+    bodies: true,
+    sends: [
+      rpc("DescribeSecret", { SecretName: "audit/one" }),
+      rpc("CreateSecret", {
+        SecretName: "audit/one",
+        VersionId: "{uuid}",
+        SecretData: "a+b=c&d",
+        SecretDataType: "text",
+        Description: "",
+      }),
+      rpc("GetSecretValue", { SecretName: "audit/one" }),
+      rpc("PutSecretValue", {
+        SecretName: "audit/one",
+        VersionId: "{uuid}",
+        SecretData: "new",
+        SecretDataType: "text",
+      }),
+      rpc("UpdateSecret", { SecretName: "audit/one", Description: "two" }),
+      rpc("DeleteSecret", { SecretName: "audit/one", RecoveryWindowInDays: 30 }),
+      rpc("RestoreSecret", { SecretName: "audit/one" }),
+    ],
+  },
+  "Aliyun.KMS.Secret with every property": {
+    create: {
+      secretName: "audit/two",
+      secretData: Redacted.make("dGV4dA=="),
+      secretDataType: "binary",
+      description: "one",
+      encryptionKeyId: KEY,
+      dkmsInstanceId: "kst-audit",
+      // A forced deletion has no window.
+      recoveryWindowInDays: 7,
+      forceDeleteWithoutRecovery: true,
+    },
+    update: {},
+    bodies: true,
+    sends: [
+      rpc("DescribeSecret", { SecretName: "audit/two" }),
+      rpc("CreateSecret", {
+        SecretName: "audit/two",
+        VersionId: "{uuid}",
+        SecretData: "dGV4dA==",
+        SecretDataType: "binary",
+        Description: "one",
+        EncryptionKeyId: KEY,
+        DKMSInstanceId: "kst-audit",
+      }),
+      rpc("GetSecretValue", { SecretName: "audit/two" }),
+      rpc("DeleteSecret", { SecretName: "audit/two", ForceDeleteWithoutRecovery: true }),
+    ],
+  },
+  "Aliyun.MNS.Queue": {
+    create: { queueName: "audit" },
+    update: {
+      delaySeconds: 1,
+      maximumMessageSize: 1024,
+      messageRetentionPeriod: 60,
+      visibilityTimeout: 2,
+      pollingWaitSeconds: 3,
+      loggingEnabled: true,
+    },
+    bodies: true,
+    sends: [
+      `GetQueueAttributes GET ${QUEUES}/audit`,
+      `CreateQueue PUT ${QUEUES}/audit ${mnsXml("Queue", "<DelaySeconds>0</DelaySeconds><MaximumMessageSize>65536</MaximumMessageSize><MessageRetentionPeriod>345600</MessageRetentionPeriod><VisibilityTimeout>30</VisibilityTimeout><PollingWaitSeconds>0</PollingWaitSeconds><LoggingEnabled>False</LoggingEnabled>")}`,
+      `SetQueueAttributes PUT ${QUEUES}/audit?metaoverride=true ${mnsXml("Queue", "<DelaySeconds>1</DelaySeconds><MaximumMessageSize>1024</MaximumMessageSize><MessageRetentionPeriod>60</MessageRetentionPeriod><VisibilityTimeout>2</VisibilityTimeout><PollingWaitSeconds>3</PollingWaitSeconds><LoggingEnabled>True</LoggingEnabled>")}`,
+      `DeleteQueue DELETE ${QUEUES}/audit`,
+    ],
+  },
+  "Aliyun.MNS.Topic": {
+    create: { topicName: "audit" },
+    update: { maximumMessageSize: 1024, loggingEnabled: true },
+    bodies: true,
+    sends: [
+      `GetTopicAttributes GET ${TOPICS}/audit`,
+      `CreateTopic PUT ${TOPICS}/audit ${mnsXml("Topic", "<MaximumMessageSize>65536</MaximumMessageSize><LoggingEnabled>False</LoggingEnabled>")}`,
+      `SetTopicAttributes PUT ${TOPICS}/audit?metaoverride=true ${mnsXml("Topic", "<MaximumMessageSize>1024</MaximumMessageSize><LoggingEnabled>True</LoggingEnabled>")}`,
+      `DeleteTopic DELETE ${TOPICS}/audit`,
+    ],
+  },
+  "Aliyun.MNS.Subscription": {
+    create: {
+      topicName: "audit-topic",
+      subscriptionName: "audit",
+      endpoint: "http://audit.example.com/a?b=c&d",
+    },
+    update: { notifyStrategy: "EXPONENTIAL_DECAY_RETRY" },
+    bodies: true,
+    sends: [
+      `GetSubscriptionAttributes GET ${TOPICS}/audit-topic/subscriptions/audit`,
+      `Subscribe PUT ${TOPICS}/audit-topic/subscriptions/audit ${mnsXml("Subscription", "<Endpoint>http://audit.example.com/a?b=c&amp;d</Endpoint><NotifyStrategy>BACKOFF_RETRY</NotifyStrategy><NotifyContentFormat>XML</NotifyContentFormat>")}`,
+      `SetSubscriptionAttributes PUT ${TOPICS}/audit-topic/subscriptions/audit?metaoverride=true ${mnsXml("Subscription", "<NotifyStrategy>EXPONENTIAL_DECAY_RETRY</NotifyStrategy>")}`,
+      `Unsubscribe DELETE ${TOPICS}/audit-topic/subscriptions/audit`,
+    ],
+  },
+  "Aliyun.MNS.Subscription with every property": {
+    create: {
+      topicName: "audit-topic",
+      subscriptionName: "audit-full",
+      endpoint: "acs:mns:cn-hongkong:123456:queues/audit-queue",
+      filterTag: "created",
+      notifyStrategy: "EXPONENTIAL_DECAY_RETRY",
+      notifyContentFormat: "SIMPLIFIED",
+    },
+    update: { notifyStrategy: "BACKOFF_RETRY" },
+    bodies: true,
+    sends: [
+      `GetSubscriptionAttributes GET ${TOPICS}/audit-topic/subscriptions/audit-full`,
+      `Subscribe PUT ${TOPICS}/audit-topic/subscriptions/audit-full ${mnsXml("Subscription", "<Endpoint>acs:mns:cn-hongkong:123456:queues/audit-queue</Endpoint><FilterTag>created</FilterTag><NotifyStrategy>EXPONENTIAL_DECAY_RETRY</NotifyStrategy><NotifyContentFormat>SIMPLIFIED</NotifyContentFormat>")}`,
+      `SetSubscriptionAttributes PUT ${TOPICS}/audit-topic/subscriptions/audit-full?metaoverride=true ${mnsXml("Subscription", "<NotifyStrategy>BACKOFF_RETRY</NotifyStrategy>")}`,
+      `Unsubscribe DELETE ${TOPICS}/audit-topic/subscriptions/audit-full`,
+    ],
+  },
+  "Aliyun.SLS.Project": {
+    create: { projectName: "audit" },
+    update: { description: "two" },
+    bodies: true,
+    sends: [
+      `GetProject GET audit.${LOGS}/`,
+      `CreateProject POST ${LOGS}/ {"projectName":"audit","description":""}`,
+      `UpdateProject PUT audit.${LOGS}/ {"description":"two"}`,
+      `DeleteProject DELETE audit.${LOGS}/`,
+    ],
+  },
+  "Aliyun.SLS.Project with every property": {
+    create: {
+      projectName: "audit-full",
+      description: "one",
+      dataRedundancyType: "ZRS",
+      forceDelete: true,
+    },
+    update: { description: "two" },
+    bodies: true,
+    sends: [
+      `GetProject GET audit-full.${LOGS}/`,
+      `CreateProject POST ${LOGS}/ {"projectName":"audit-full","description":"one","dataRedundancyType":"ZRS"}`,
+      `UpdateProject PUT audit-full.${LOGS}/ {"description":"two"}`,
+      `DeleteProject DELETE audit-full.${LOGS}/?forceDelete=true`,
+    ],
+  },
+  "Aliyun.SLS.Logstore": {
+    create: { projectName: "audit-project", logstoreName: "audit" },
+    update: {
+      ttl: 90,
+      hotTtl: 30,
+      infrequentAccessTtl: 60,
+      autoSplit: true,
+      maxSplitShard: 8,
+      mode: "query",
+      enableTracking: true,
+      appendMeta: true,
+    },
+    bodies: true,
+    sends: [
+      `GetLogStore GET audit-project.${LOGS}/logstores/audit`,
+      `CreateLogStore POST audit-project.${LOGS}/logstores {"logstoreName":"audit","ttl":30,"autoSplit":false,"maxSplitShard":64,"mode":"standard","enable_tracking":false,"appendMeta":false,"shardCount":2}`,
+      `UpdateLogStore PUT audit-project.${LOGS}/logstores/audit {"logstoreName":"audit","ttl":90,"hot_ttl":30,"infrequentAccessTTL":60,"autoSplit":true,"maxSplitShard":8,"mode":"query","enable_tracking":true,"appendMeta":true}`,
+      `DeleteLogStore DELETE audit-project.${LOGS}/logstores/audit`,
+    ],
+  },
+  "Aliyun.SLS.Index": {
+    create: { projectName: "audit-project", logstoreName: "audit-bare", line: {} },
+    update: {
+      line: { token: [","], caseSensitive: true, chinese: true, includeKeys: ["level"] },
+      keys: {
+        level: { type: "text", alias: "severity", token: [";"] },
+        took: { type: "long", docValue: false },
+      },
+      maxTextLen: 64,
+    },
+    bodies: true,
+    sends: [
+      `GetIndex GET audit-project.${LOGS}/logstores/audit-bare/index`,
+      `CreateIndex POST audit-project.${LOGS}/logstores/audit-bare/index {"line":{"token":${JSON.stringify(TOKENS)},"caseSensitive":false,"chn":false},"max_text_len":2048}`,
+      `UpdateIndex PUT audit-project.${LOGS}/logstores/audit-bare/index {"line":{"token":[","],"caseSensitive":true,"chn":true,"include_keys":["level"]},"keys":{"level":{"type":"text","token":[";"],"caseSensitive":false,"chn":false,"alias":"severity","doc_value":true},"took":{"type":"long","alias":"","doc_value":false}},"max_text_len":64}`,
+      `DeleteIndex DELETE audit-project.${LOGS}/logstores/audit-bare/index`,
+    ],
+  },
+  "Aliyun.CAS.Certificate": {
+    create: {
+      certName: "audit",
+      certificate: pem("b25l"),
+      privateKey: Redacted.make(PRIVATE_KEY),
+    },
+    // CAS changes no certificate, so the new one takes the place of the old one.
+    update: { certificate: pem("dHdv") },
+    bodies: true,
+    sends: [
+      rpc("ListUserCertificateOrder", { OrderType: "UPLOAD", CurrentPage: 1, ShowSize: 50 }),
+      ...["b25l", "dHdv"].map((body) =>
+        rpc("UploadUserCertificate", {
+          Name: "audit",
+          Cert: pem(body),
+          Key: PRIVATE_KEY,
+          ClientToken: "{uuid}",
+        }),
+      ),
+      ...[1, 2].flatMap((id) => [
+        rpc("GetUserCertificateDetail", { CertId: id }),
+        rpc("DeleteUserCertificate", { CertId: id }),
+      ]),
+    ],
+  },
+  "Aliyun.CR.Namespace": {
+    create: { instanceId: "cri-audit", namespaceName: "audit" },
+    update: { autoCreateRepo: true, defaultRepoType: "PUBLIC" },
+    bodies: true,
+    sends: [
+      rpc("GetNamespace", { ...inInstance, NamespaceName: "audit" }),
+      rpc("CreateNamespace", {
+        ...inInstance,
+        NamespaceName: "audit",
+        AutoCreateRepo: false,
+        DefaultRepoType: "PRIVATE",
+      }),
+      rpc("UpdateNamespace", {
+        ...inInstance,
+        NamespaceName: "audit",
+        AutoCreateRepo: true,
+        DefaultRepoType: "PUBLIC",
+      }),
+      rpc("DeleteNamespace", { ...inInstance, NamespaceName: "audit" }),
+    ],
+  },
+  "Aliyun.CR.Repository": {
+    create: { instanceId: "cri-audit", namespaceName: "audit-space", repoName: "audit" },
+    update: { repoType: "PUBLIC", summary: "two", detail: "# Two", tagImmutability: true },
+    bodies: true,
+    sends: [
+      rpc("GetRepository", {
+        ...inInstance,
+        RepoNamespaceName: "audit-space",
+        RepoName: "audit",
+      }),
+      rpc("CreateRepository", {
+        ...inInstance,
+        RepoNamespaceName: "audit-space",
+        RepoName: "audit",
+        RepoType: "PRIVATE",
+        Summary: "audit",
+        Detail: "",
+        TagImmutability: false,
+      }),
+      rpc("UpdateRepository", {
+        ...inInstance,
+        RepoId: "crr-1",
+        RepoType: "PUBLIC",
+        Summary: "two",
+        Detail: "# Two",
+        TagImmutability: true,
+      }),
+      rpc("DeleteRepository", { ...inInstance, RepoId: "crr-1" }),
+    ],
+  },
+};
+/** What a stack loads its secrets with. It finds the secret that is there from the start. */
+export const SECRETS = {
+  "Aliyun.Secrets": {
+    options: { prefix: "audit-" },
+    bodies: true,
+    sends: [
+      rpc("ListSecrets", { PageNumber: 1, PageSize: 100 }),
+      rpc("GetSecretValue", { SecretName: "audit-secret" }),
+    ],
+  },
 };
 
 const bucket = { bucketName: BUCKET };
@@ -191,6 +569,48 @@ const SETTINGS = {
   "content-encoding": "gzip",
   "x-oss-meta-by": "audit",
 };
+const key = { keyId: KEY };
+const secret = { secretName: "audit-secret" };
+const queue = { queueName: "audit-queue" };
+const topic = { topicName: "audit-topic" };
+const logstore = { projectName: "audit-project", logstoreName: "audit-store" };
+const instance = { instanceId: "cri-audit" };
+/** The private endpoint of the region. */
+const INTERNAL = `${ACCOUNT}.mns.{region}-internal.aliyuncs.com`;
+const FORM = { "content-type": "application/x-www-form-urlencoded" };
+const XML = { "content-type": "text/xml" };
+/** @param {string} action @param {Parameters<typeof form>[0]} parameters */
+const rpcCall = (action, parameters) => ({
+  sends: `${action} POST /?Format=JSON`,
+  headers: FORM,
+  body: form(parameters),
+});
+/** Data the way the fake KMS closes it. */
+const CLOSED = Buffer.from(JSON.stringify([KEY, '{"for":"audit"}', "dGV4dA=="])).toString("base64");
+/**
+ * Two logs as the `LogGroup` of the documentation, byte by byte: a field starts with its
+ * number times eight, plus two for one with a length, and its length.
+ */
+const LOG_GROUP = Buffer.concat([
+  // Logs = 1, 20 bytes: Time = 1 with 1700000000 in groups of seven bits, Contents = 2.
+  Buffer.from([0x0a, 20, 0x08, 0x80, 0xe2, 0xcf, 0xaa, 0x06, 0x12, 12, 0x0a, 5]),
+  Buffer.from("level"),
+  Buffer.from([0x12, 3]),
+  Buffer.from("bad"),
+  // The second log has text of more than one byte per character.
+  Buffer.from([0x0a, 16, 0x08, 0x81, 0xe2, 0xcf, 0xaa, 0x06, 0x12, 8, 0x0a, 1]),
+  Buffer.from("k"),
+  Buffer.from([0x12, 3, 0xe6, 0x97, 0xa5]),
+  // Topic = 3, Source = 4, LogTags = 6.
+  Buffer.from([0x1a, 1]),
+  Buffer.from("T"),
+  Buffer.from([0x22, 1]),
+  Buffer.from("S"),
+  Buffer.from([0x32, 6, 0x0a, 1]),
+  Buffer.from("x"),
+  Buffer.from([0x12, 1]),
+  Buffer.from("y"),
+]);
 const DELETE_BODY =
   "<Delete><Quiet>false</Quiet><Object><Key>one</Key></Object><Object><Key>two</Key></Object></Delete>";
 
@@ -200,9 +620,12 @@ const DELETE_BODY =
  * headers and the body are complete, but for the headers that sign a request.
  * A binding that returns a signed URL sends nothing. Its URL counts as sent with
  * the expected method, which the signature has to cover.
+ * In a body with `random`, `{uuid}` stands for a random ID. A body that is `packed` is
+ * compressed on the wire, and there is more than one way to do that.
  * @type {Record<string, {
- *   to: object[], request: Record<string, unknown>, sends: string,
- *   bucket?: string, headers?: Record<string, string>, body?: string, presigned?: true,
+ *   to: object[], request?: unknown, sends: string, bucket?: string,
+ *   headers?: Record<string, string>, body?: string | Uint8Array, random?: true, packed?: true,
+ *   presigned?: true,
  * }>}
  */
 export const CALLS = {
@@ -331,6 +754,184 @@ export const CALLS = {
     sends: `InvokeFunction POST ${FUNCTION}/invocations`,
     headers: { "content-type": "application/octet-stream", "x-fc-invocation-type": "Sync" },
   },
+  "Aliyun.KMS.Encrypt": {
+    to: [key],
+    request: { plaintext: "text" },
+    ...rpcCall("Encrypt", { KeyId: KEY, Plaintext: "dGV4dA==" }),
+  },
+  "Aliyun.KMS.Encrypt of bytes with a context": {
+    to: [key],
+    request: { plaintext: Uint8Array.of(0, 255), encryptionContext: { for: "audit" } },
+    ...rpcCall("Encrypt", {
+      KeyId: KEY,
+      Plaintext: "AP8=",
+      EncryptionContext: '{"for":"audit"}',
+    }),
+  },
+  "Aliyun.KMS.Decrypt": {
+    to: [key],
+    request: { ciphertextBlob: CLOSED, encryptionContext: { for: "audit" } },
+    ...rpcCall("Decrypt", { CiphertextBlob: CLOSED, EncryptionContext: '{"for":"audit"}' }),
+  },
+  "Aliyun.KMS.GenerateDataKey": {
+    to: [key],
+    ...rpcCall("GenerateDataKey", { KeyId: KEY, KeySpec: "AES_256" }),
+  },
+  "Aliyun.KMS.GenerateDataKey with every parameter": {
+    to: [key],
+    request: { keySpec: "AES_128", encryptionContext: { for: "audit" } },
+    ...rpcCall("GenerateDataKey", {
+      KeyId: KEY,
+      KeySpec: "AES_128",
+      EncryptionContext: '{"for":"audit"}',
+    }),
+  },
+  "Aliyun.KMS.GetSecretValue": {
+    to: [secret],
+    ...rpcCall("GetSecretValue", { SecretName: "audit-secret" }),
+  },
+  "Aliyun.KMS.GetSecretValue of a version": {
+    to: [secret],
+    request: { versionId: "1", versionStage: "ACSCurrent" },
+    ...rpcCall("GetSecretValue", {
+      SecretName: "audit-secret",
+      VersionId: "1",
+      VersionStage: "ACSCurrent",
+    }),
+  },
+  "Aliyun.KMS.PutSecretValue": {
+    to: [secret],
+    request: { secretData: "new" },
+    random: true,
+    ...rpcCall("PutSecretValue", {
+      SecretName: "audit-secret",
+      VersionId: "{uuid}",
+      SecretData: "new",
+      SecretDataType: "text",
+    }),
+  },
+  "Aliyun.KMS.PutSecretValue with every parameter": {
+    to: [secret],
+    request: { secretData: Redacted.make("dGV4dA=="), secretDataType: "binary", versionId: "2" },
+    ...rpcCall("PutSecretValue", {
+      SecretName: "audit-secret",
+      VersionId: "2",
+      SecretData: "dGV4dA==",
+      SecretDataType: "binary",
+    }),
+  },
+  "Aliyun.MNS.SendMessage": {
+    to: [queue],
+    request: { body: 'a <b> & "c"\r\n' },
+    sends: `SendMessage POST ${QUEUES}/audit-queue/messages`,
+    headers: XML,
+    body: mnsXml("Message", "<MessageBody>a &lt;b&gt; &amp; &quot;c&quot;&#13;\n</MessageBody>"),
+  },
+  "Aliyun.MNS.SendMessage from a VPC": {
+    to: [queue, { internal: true }],
+    request: { body: "text", delaySeconds: 5 },
+    sends: `SendMessage POST ${INTERNAL}/queues/audit-queue/messages`,
+    headers: XML,
+    body: mnsXml("Message", "<MessageBody>text</MessageBody><DelaySeconds>5</DelaySeconds>"),
+  },
+  "Aliyun.MNS.BatchSendMessage": {
+    to: [queue],
+    request: [{ body: "one" }, { body: "two", delaySeconds: 5 }],
+    sends: `BatchSendMessage POST ${QUEUES}/audit-queue/messages`,
+    headers: XML,
+    body: mnsXml(
+      "Messages",
+      "<Message><MessageBody>one</MessageBody></Message><Message><MessageBody>two</MessageBody><DelaySeconds>5</DelaySeconds></Message>",
+    ),
+  },
+  "Aliyun.MNS.BatchSendMessage from a VPC": {
+    to: [queue, { internal: true }],
+    request: [{ body: "one" }],
+    sends: `BatchSendMessage POST ${INTERNAL}/queues/audit-queue/messages`,
+    headers: XML,
+    body: mnsXml("Messages", "<Message><MessageBody>one</MessageBody></Message>"),
+  },
+  "Aliyun.MNS.ReceiveMessage": {
+    to: [queue],
+    sends: `ReceiveMessage GET ${QUEUES}/audit-queue/messages`,
+  },
+  "Aliyun.MNS.ReceiveMessage of several from a VPC": {
+    to: [queue, { internal: true }],
+    request: { maxMessages: 16, waitSeconds: 10 },
+    sends: `BatchReceiveMessage GET ${INTERNAL}/queues/audit-queue/messages?numOfMessages=16&waitseconds=10`,
+  },
+  "Aliyun.MNS.DeleteMessage": {
+    to: [queue],
+    request: { receiptHandle: RECEIPT },
+    // Message Service wants the receipt as it is.
+    sends: `DeleteMessage DELETE ${QUEUES}/audit-queue/messages?ReceiptHandle=${RECEIPT}`,
+  },
+  "Aliyun.MNS.DeleteMessage from a VPC": {
+    to: [queue, { internal: true }],
+    request: { receiptHandle: RECEIPT },
+    sends: `DeleteMessage DELETE ${INTERNAL}/queues/audit-queue/messages?ReceiptHandle=${RECEIPT}`,
+  },
+  "Aliyun.MNS.PublishMessage": {
+    to: [topic],
+    request: { body: "text" },
+    sends: `PublishMessage POST ${TOPICS}/audit-topic/messages`,
+    headers: XML,
+    body: mnsXml("Message", "<MessageBody>text</MessageBody>"),
+  },
+  "Aliyun.MNS.PublishMessage from a VPC": {
+    to: [topic, { internal: true }],
+    request: { body: "text", messageTag: "created" },
+    sends: `PublishMessage POST ${INTERNAL}/topics/audit-topic/messages`,
+    headers: XML,
+    body: mnsXml("Message", "<MessageBody>text</MessageBody><MessageTag>created</MessageTag>"),
+  },
+  "Aliyun.SLS.PutLogs": {
+    to: [logstore],
+    request: {
+      logs: [
+        { time: new Date(1_700_000_000_999), contents: { level: "bad" } },
+        { time: new Date(1_700_000_001_000), contents: { k: "日" } },
+      ],
+      topic: "T",
+      source: "S",
+      tags: { x: "y" },
+    },
+    sends: `PutLogs POST audit-project.${LOGS}/logstores/audit-store/shards/lb`,
+    headers: { "content-type": "application/x-protobuf", "x-log-compresstype": "lz4" },
+    body: LOG_GROUP,
+    packed: true,
+  },
+  "Aliyun.SLS.GetLogs": {
+    to: [logstore],
+    request: { from: new Date(1_700_000_000_000), to: new Date(1_700_000_060_000) },
+    sends: `GetLogsV2 POST audit-project.${LOGS}/logstores/audit-store/logs`,
+    headers: { "content-type": "application/json" },
+    body: '{"from":1700000000,"to":1700000060,"query":"","topic":"","line":100,"offset":0,"reverse":false}',
+  },
+  "Aliyun.SLS.GetLogs with every parameter": {
+    to: [logstore],
+    request: {
+      from: new Date(1_700_000_000_000),
+      to: new Date(1_700_000_060_000),
+      query: "level: bad",
+      topic: "T",
+      line: 5,
+      offset: 10,
+      reverse: true,
+    },
+    sends: `GetLogsV2 POST audit-project.${LOGS}/logstores/audit-store/logs`,
+    headers: { "content-type": "application/json" },
+    body: '{"from":1700000000,"to":1700000060,"query":"level: bad","topic":"T","line":5,"offset":10,"reverse":true}',
+  },
+  "Aliyun.CR.GetAuthorizationToken": {
+    to: [instance],
+    ...rpcCall("GetAuthorizationToken", { InstanceId: "cri-audit", ExpiresInHours: 1 }),
+  },
+  "Aliyun.CR.GetAuthorizationToken for a day": {
+    to: [instance],
+    request: { expiresInHours: 24 },
+    ...rpcCall("GetAuthorizationToken", { InstanceId: "cri-audit", ExpiresInHours: 24 }),
+  },
   "Aliyun.FC.InvokeFunction for later": {
     to: [inFunction],
     request: { payload: "{}", contentType: "application/json", invocationType: "Async" },
@@ -339,5 +940,5 @@ export const CALLS = {
     body: "{}",
   },
 };
-/** The binding a scenario in {@link CALLS} is about. @param {string} from */
-export const bindingOf = (from) => from.split(" ")[0];
+/** The resource or binding a scenario is about. @param {string} from */
+export const idOf = (from) => from.split(" ")[0];

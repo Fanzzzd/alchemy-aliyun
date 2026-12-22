@@ -9,14 +9,30 @@
 // The account host of FC is from https://help.aliyun.com/en/functioncompute/fc-endpoints,
 // and the permissions of OSS are from the page of each API under
 // https://help.aliyun.com/en/oss/developer-reference/ and from the metadata of Oss 2019-05-17.
+// Message Service has metadata only for its newer OpenAPI, which cannot send messages. Its
+// rows are from the page of each API under
+// https://help.aliyun.com/zh/mns/developer-reference/api-mns-2015-06-06-overview, and its
+// permissions from https://help.aliyun.com/zh/mns/developer-reference/authorization-information.
+// The rows of Log Service are from the metadata of Sls 2020-12-30, whose requests still name
+// version 0.6.0: https://help.aliyun.com/zh/sls/developer-reference/request-headers.
 
 /** `{region}` and `{account}` stand for one label. */
 export const SERVICES = {
   alidns: { version: "2015-01-09", hosts: ["alidns.aliyuncs.com"] },
+  cas: { version: "2020-04-07", hosts: ["cas.aliyuncs.com"] },
+  cr: { version: "2018-12-01", hosts: ["cr.{region}.aliyuncs.com"] },
   ecs: { version: "2014-05-26", hosts: ["ecs.{region}.aliyuncs.com"] },
   fc: { version: "2023-03-30", hosts: ["{account}.{region}.fc.aliyuncs.com"] },
+  kms: { version: "2016-01-20", hosts: ["kms.{region}.aliyuncs.com"] },
+  mns: {
+    version: "2015-06-06",
+    // The second one is for callers in a VPC of the region.
+    hosts: ["{account}.mns.{region}.aliyuncs.com", "{account}.mns.{region}-internal.aliyuncs.com"],
+  },
   ram: { version: "2015-05-01", hosts: ["ram.aliyuncs.com"] },
   rds: { version: "2014-08-15", hosts: ["rds.aliyuncs.com", "rds.{region}.aliyuncs.com"] },
+  // A request to a project has the name of the project in front.
+  sls: { version: "0.6.0", hosts: ["{region}.log.aliyuncs.com"] },
   sts: { version: "2015-04-01", hosts: ["sts.{region}.aliyuncs.com"] },
   vpc: { version: "2016-04-28", hosts: ["vpc.{region}.aliyuncs.com"] },
 };
@@ -27,7 +43,10 @@ export const OSS_HOST = "oss-{region}.aliyuncs.com";
 const RPC = {
   alidns:
     "AddDomainRecord DeleteDomainRecord DescribeDomainRecordInfo DescribeDomainRecords DescribeDomains UpdateDomainRecord",
+  cas: "DeleteUserCertificate GetUserCertificateDetail ListUserCertificateOrder UploadUserCertificate",
+  cr: "CreateNamespace CreateRepository DeleteNamespace DeleteRepository GetAuthorizationToken GetNamespace GetRepository UpdateNamespace UpdateRepository",
   ecs: "AuthorizeSecurityGroup CreateSecurityGroup DeleteSecurityGroup DescribeSecurityGroupAttribute DescribeSecurityGroups ModifySecurityGroupAttribute RevokeSecurityGroup",
+  kms: "CancelKeyDeletion CreateAlias CreateKey CreateSecret Decrypt DeleteAlias DeleteSecret DescribeKey DescribeSecret DisableKey EnableKey Encrypt GenerateDataKey GetSecretValue ListAliases ListKeys ListSecrets PutSecretValue RestoreSecret ScheduleKeyDeletion UpdateAlias UpdateKeyDescription UpdateSecret",
   ram: "AddUserToGroup AttachPolicyToGroup AttachPolicyToRole AttachPolicyToUser CreateAccessKey CreateGroup CreatePolicy CreatePolicyVersion CreateRole CreateUser DeleteAccessKey DeleteGroup DeletePolicy DeletePolicyVersion DeleteRole DeleteUser DetachPolicyFromGroup DetachPolicyFromRole DetachPolicyFromUser GetGroup GetPolicy GetRole GetUser ListAccessKeys ListEntitiesForPolicy ListGroupsForUser ListPolicies ListPoliciesForGroup ListPoliciesForRole ListPoliciesForUser ListPolicyVersions RemoveUserFromGroup UpdateAccessKey UpdateGroup UpdatePolicyDescription UpdateRole UpdateUser",
   rds: "CreateAccount CreateDBInstance CreateDatabase DeleteDBInstance DescribeAccounts DescribeDBInstanceAttribute DescribeDBInstanceSSL DescribeDatabases GrantAccountPrivilege ModifyDBInstanceDeletionProtection ModifyDBInstanceSSL ModifyDBInstanceSpec ModifySecurityIps ResetAccountPassword",
   sts: "AssumeRole GetCallerIdentity",
@@ -62,20 +81,121 @@ const FC = {
   UpdateTrigger: "PUT /functions/{}/triggers/{}",
 };
 /**
- * Every documented operation by name. The names of the APIs in use are unique.
+ * Operations of Message Service, which a request does not name. `{}` stands for one path
+ * segment, a query has `?` in front of the parameters that may be missing, and `root` is
+ * the root element of the body. `needs` has the permission that RAM checks and the
+ * resource it checks it on.
+ */
+const MNS = {
+  CreateQueue: { sends: "PUT /queues/{}", root: "Queue", needs: "CreateQueue /queues/{}" },
+  SetQueueAttributes: {
+    sends: "PUT /queues/{} metaoverride=true",
+    root: "Queue",
+    needs: "SetQueueAttributes /queues/{}",
+  },
+  GetQueueAttributes: { sends: "GET /queues/{}", needs: "GetQueueAttributes /queues/{}" },
+  DeleteQueue: { sends: "DELETE /queues/{}", needs: "DeleteQueue /queues/{}" },
+  CreateTopic: { sends: "PUT /topics/{}", root: "Topic", needs: "CreateTopic /topics/{}" },
+  SetTopicAttributes: {
+    sends: "PUT /topics/{} metaoverride=true",
+    root: "Topic",
+    needs: "SetTopicAttributes /topics/{}",
+  },
+  GetTopicAttributes: { sends: "GET /topics/{}", needs: "GetTopicAttributes /topics/{}" },
+  DeleteTopic: { sends: "DELETE /topics/{}", needs: "DeleteTopic /topics/{}" },
+  Subscribe: {
+    sends: "PUT /topics/{}/subscriptions/{}",
+    root: "Subscription",
+    needs: "Subscribe /topics/{}/subscriptions/{}",
+  },
+  SetSubscriptionAttributes: {
+    sends: "PUT /topics/{}/subscriptions/{} metaoverride=true",
+    root: "Subscription",
+    needs: "SetSubscriptionAttributes /topics/{}/subscriptions/{}",
+  },
+  GetSubscriptionAttributes: {
+    sends: "GET /topics/{}/subscriptions/{}",
+    needs: "GetSubscriptionAttributes /topics/{}/subscriptions/{}",
+  },
+  Unsubscribe: {
+    sends: "DELETE /topics/{}/subscriptions/{}",
+    needs: "Unsubscribe /topics/{}/subscriptions/{}",
+  },
+  SendMessage: {
+    sends: "POST /queues/{}/messages",
+    root: "Message",
+    needs: "SendMessage /queues/{}/messages",
+  },
+  BatchSendMessage: {
+    sends: "POST /queues/{}/messages",
+    root: "Messages",
+    needs: "SendMessage /queues/{}/messages",
+  },
+  ReceiveMessage: {
+    sends: "GET /queues/{}/messages ?waitseconds=\\d+",
+    needs: "ReceiveMessage /queues/{}/messages",
+  },
+  BatchReceiveMessage: {
+    sends: "GET /queues/{}/messages numOfMessages=\\d+ ?waitseconds=\\d+",
+    needs: "ReceiveMessage /queues/{}/messages",
+  },
+  DeleteMessage: {
+    sends: "DELETE /queues/{}/messages ReceiptHandle=[\\w+/=-]+",
+    needs: "DeleteMessage /queues/{}/messages",
+  },
+  PublishMessage: {
+    sends: "POST /topics/{}/messages",
+    root: "Message",
+    needs: "PublishMessage /topics/{}/messages",
+  },
+};
+/** Operations of Log Service, in the same form. The path of a resource starts at the project. */
+const SLS = {
+  // It goes to the region, since there is no project yet.
+  CreateProject: { sends: "POST /", needs: "CreateProject project/{projectName}", region: true },
+  GetProject: { sends: "GET /", needs: "GetProject project" },
+  UpdateProject: { sends: "PUT /", needs: "UpdateProject project" },
+  DeleteProject: { sends: "DELETE / ?forceDelete=true", needs: "DeleteProject project" },
+  CreateLogStore: {
+    sends: "POST /logstores",
+    needs: "CreateLogStore project/logstore/{logstoreName}",
+  },
+  GetLogStore: { sends: "GET /logstores/{}", needs: "GetLogStore project/logstore/{}" },
+  UpdateLogStore: { sends: "PUT /logstores/{}", needs: "UpdateLogStore project/logstore/{}" },
+  DeleteLogStore: { sends: "DELETE /logstores/{}", needs: "DeleteLogStore project/logstore/{}" },
+  CreateIndex: { sends: "POST /logstores/{}/index", needs: "CreateIndex project/logstore/{}" },
+  GetIndex: { sends: "GET /logstores/{}/index", needs: "GetIndex project/logstore/{}" },
+  UpdateIndex: { sends: "PUT /logstores/{}/index", needs: "UpdateIndex project/logstore/{}" },
+  DeleteIndex: { sends: "DELETE /logstores/{}/index", needs: "DeleteIndex project/logstore/{}" },
+  PutLogs: { sends: "POST /logstores/{}/shards/lb", needs: "PostLogStoreLogs project/logstore/{}" },
+  GetLogsV2: { sends: "POST /logstores/{}/logs", needs: "GetLogStoreLogs project/logstore/{}" },
+};
+/** @param {Uint8Array | string} body */
+const textOf = (body) => (typeof body === "string" ? body : new TextDecoder().decode(body));
+/** @param {string} path */
+const patternOf = (path) => new RegExp(`^${path.replaceAll("{}", "([^/]+)")}$`);
+/** @param {Record<string, { sends: string }>} table */
+const routesOf = (table, service) =>
+  Object.entries(table).map(([action, { sends }]) => {
+    const [method, path] = sends.split(" ");
+    return [`${service} ${action}`, { service, method, path: patternOf(path) }];
+  });
+/**
+ * Every documented operation, as `<service> <name>`.
  * @type {Map<string, { service: keyof typeof SERVICES, method: string, path: RegExp }>}
  */
 export const OPERATIONS = new Map([
+  ...routesOf(MNS, "mns"),
+  ...routesOf(SLS, "sls"),
   ...Object.entries(RPC).flatMap(([service, actions]) =>
-    actions.split(" ").map((action) => [action, { service, method: "POST", path: /^\/$/ }]),
+    actions
+      .split(" ")
+      .map((action) => [`${service} ${action}`, { service, method: "POST", path: /^\/$/ }]),
   ),
   ...Object.entries(FC).map(([action, route]) => {
     const [method, path] = route.split(" ");
-    const pattern = path.replaceAll("{}", "[^/]+");
-    return [
-      action,
-      { service: "fc", method, path: new RegExp(`^/${SERVICES.fc.version}${pattern}$`) },
-    ];
+    const pattern = patternOf(`/${SERVICES.fc.version}${path}`);
+    return [`fc ${action}`, { service: "fc", method, path: pattern }];
   }),
 ]);
 
@@ -89,31 +209,233 @@ export const hostsOf = (service, region, account) =>
     : SERVICES[service]?.hosts.map((host) => fill(host, region, account));
 
 /**
- * What is wrong with an RPC or ROA request, compared with the documentation of
- * the operation it names. Signatures are checked in wire.mjs.
- * @param {{ method: string, host: string, path: string, headers: Record<string, unknown> }} request
+ * A permission that RAM checks, and the last field of the resource it checks it on.
+ * @typedef {{ action: string, resource: string }} Need
+ */
+/**
+ * Find the operation of a request that does not name it. It throws on a request that is
+ * in no row, so nothing undocumented can pass.
+ * @param {Record<string, { sends: string, root?: string, needs: string, region?: true }>} table
+ * @param {{ method: string, path: string, search: string, body: Uint8Array | string }} request
+ */
+function lookUp(table, { method, path, search, body }) {
+  // The root of an XML document, behind its declaration.
+  const root = /^\s*(?:<\?[^>]*>\s*)?<(\w+)[\s>]/.exec(textOf(body))?.[1];
+  const query = search.split("&").filter(Boolean);
+  for (const [operation, row] of Object.entries(table)) {
+    const [verb, route, ...parameters] = row.sends.split(" ");
+    const match = patternOf(route).exec(path);
+    if (verb !== method || !match || row.root !== root) continue;
+    const left = new Set(query);
+    const fits = parameters.every((parameter) => {
+      const pattern = new RegExp(`^${parameter.replace("?", "")}$`);
+      const found = query.find((pair) => pattern.test(pair));
+      if (found) left.delete(found);
+      return found || parameter.startsWith("?");
+    });
+    if (fits && !left.size) return { operation, row, names: match.slice(1) };
+  }
+  throw new Error(`Unknown request: ${method} ${path}?${search}${root ? ` with a ${root}` : ""}`);
+}
+/** @param {string} needs @param {string[]} names */
+const fillIn = (needs, names) => {
+  let at = 0;
+  const [action, resource] = needs.split(" ");
+  return [action, resource.replaceAll("{}", () => names[at++])];
+};
+/**
+ * The operation of a Message Service request, and the permission it needs.
+ * @param {{ method: string, path: string, search: string, body: Uint8Array | string }} request
+ * @returns {{ operation: string, names: string[], needs: Need[] }}
+ */
+export function mnsOperation(request) {
+  const { operation, row, names } = lookUp(MNS, request);
+  const [action, resource] = fillIn(row.needs, names);
+  return { operation, names, needs: [{ action: "mns:" + action, resource }] };
+}
+/**
+ * The same for Log Service. `project` is in the host of the request, unless the
+ * request creates one.
+ * @param {{ method: string, path: string, search: string, body: Uint8Array | string, project?: string }} request
+ * @returns {{ operation: string, names: string[], needs: Need[] }}
+ */
+export function slsOperation({ project, ...request }) {
+  // Requests to a region and to a project have rows of their own.
+  const table = Object.fromEntries(
+    Object.entries(SLS).filter(([, row]) => (row.region === true) === (project === undefined)),
+  );
+  // Log Service takes no XML, and its bodies may be compressed.
+  const { operation, row, names } = lookUp(table, { ...request, body: "" });
+  // What a request creates is only named in its body.
+  const made = /\{(\w+)\}/.exec(row.needs)?.[1];
+  const [action, resource] = fillIn(
+    made ? row.needs.replace(`{${made}}`, JSON.parse(textOf(request.body))[made]) : row.needs,
+    names,
+  );
+  const path = project === undefined ? resource : resource.replace("project", "project/" + project);
+  return { operation, names, needs: [{ action: "log:" + action, resource: path }] };
+}
+/** The project in the host of a Log Service request. @param {string} host @param {string} region */
+export const projectOf = (host, region) => {
+  const [endpoint] = hostsOf("sls", region, "");
+  return host === endpoint || !host.endsWith("." + endpoint)
+    ? undefined
+    : host.slice(0, -endpoint.length - 1);
+};
+
+const KEY = "key/{KeyId}",
+  ALIAS = "{AliasName}",
+  SECRET = "secret/{SecretName}",
+  NAMESPACE = "repository/{InstanceId}/{NamespaceName}",
+  REPOSITORY = "repository/{InstanceId}/{RepoNamespaceName}/{RepoName}";
+/**
+ * The resources on which RAM checks an RPC operation. `{…}` is a parameter of the request.
+ * RAM checks an operation that is not here on every resource.
+ */
+const CHECKED_ON = {
+  CancelKeyDeletion: KEY,
+  // The key is the one that encrypted the data.
+  Decrypt: KEY,
+  DescribeKey: KEY,
+  DisableKey: KEY,
+  EnableKey: KEY,
+  Encrypt: KEY,
+  GenerateDataKey: KEY,
+  ScheduleKeyDeletion: KEY,
+  UpdateKeyDescription: KEY,
+  ListKeys: "key/*",
+  DeleteAlias: `${ALIAS} ${KEY}`,
+  UpdateAlias: `${ALIAS} ${KEY}`,
+  ListAliases: "alias/*",
+  DeleteSecret: SECRET,
+  DescribeSecret: SECRET,
+  GetSecretValue: SECRET,
+  PutSecretValue: SECRET,
+  RestoreSecret: SECRET,
+  UpdateSecret: SECRET,
+  ListSecrets: "secret/*",
+  CreateNamespace: "repository/{InstanceId}",
+  DeleteNamespace: NAMESPACE,
+  GetNamespace: NAMESPACE,
+  UpdateNamespace: NAMESPACE,
+  CreateRepository: "repository/{InstanceId}/{RepoNamespaceName}",
+  DeleteRepository: REPOSITORY,
+  GetRepository: REPOSITORY,
+  UpdateRepository: REPOSITORY,
+  GetAuthorizationToken: "instance/{InstanceId}",
+};
+/** What RAM calls the services whose permissions have another name. */
+const RAM_NAMES = { cas: "yundun-cert" };
+/**
+ * The permissions an RPC operation needs.
+ * @param {string} service
+ * @param {string} action
+ * @param {Record<string, string>} form The parameters of the request, and those of what it names by an ID.
+ * @returns {Need[]}
+ */
+export function rpcNeeds(service, action, form) {
+  return (CHECKED_ON[action] ?? "*").split(" ").map((resource) => ({
+    action: `${RAM_NAMES[service] ?? service}:${action}`,
+    resource: resource.replaceAll(/\{(\w+)\}/g, (_, name) => form[name] ?? "?"),
+  }));
+}
+
+/**
+ * The service, operation and API version a request is for. It throws when that is nothing
+ * this file has. Requests to OSS have `ossOperation`.
+ * @param {{ method: string, host: string, path: string, search: string, headers: Record<string, unknown>, body: Uint8Array | string }} request
+ * @param {string} region
+ * @returns {{ service: string, operation: string, version: unknown }}
+ */
+export function operationOf(request, region) {
+  const { headers, host } = request;
+  if (headers["x-mns-version"])
+    return {
+      service: "mns",
+      operation: mnsOperation(request).operation,
+      version: headers["x-mns-version"],
+    };
+  if (headers["x-log-apiversion"]) {
+    const { operation } = slsOperation({ ...request, project: projectOf(host, region) });
+    return { service: "sls", operation, version: headers["x-log-apiversion"] };
+  }
+  const operation = String(headers["x-acs-action"]);
+  const version = headers["x-acs-version"];
+  // Services share some names of operations, and no version.
+  const services = Object.keys(SERVICES).filter((s) => OPERATIONS.has(`${s} ${operation}`));
+  if (!services.length)
+    throw new Error(`${operation} is not a documented operation in scripts/lib/official.mjs`);
+  const service = services.find((s) => SERVICES[s].version === version) ?? services[0];
+  return { service, operation, version };
+}
+/**
+ * What is wrong with a request, compared with the documentation of its operation.
+ * Signatures are checked in wire.mjs.
+ * @param {Parameters<typeof operationOf>[0]} request
  * @param {{ region: string, account: string }} place
  * @returns {string[]}
  */
-export function protocolProblems({ method, host, path, headers }, { region, account }) {
-  const action = String(headers["x-acs-action"]);
-  const operation = OPERATIONS.get(action);
-  if (!operation) return [`${action} is not a documented operation in scripts/lib/official.mjs`];
-  const { service } = operation;
+export function protocolProblems(request, { region, account }) {
+  let known;
+  try {
+    known = operationOf(request, region);
+  } catch (cause) {
+    return [cause.message];
+  }
+  const { service, operation: action, version } = known;
+  const { method, host, path } = request;
+  const { method: verb, path: pattern } = OPERATIONS.get(`${service} ${action}`);
   const problems = [];
   const hosts = hostsOf(service, region, account);
-  if (!hosts.includes(host))
+  // A project is one label in front of the host.
+  const project = service === "sls" ? projectOf(host, region) : undefined;
+  if (!hosts.includes(project === undefined ? host : host.slice(project.length + 1)))
     problems.push(`${action} goes to ${host}, documented as ${hosts.join(" or ")}`);
-  const version = headers["x-acs-version"];
   if (version !== SERVICES[service].version)
     problems.push(
       `${action} uses API version ${version}, documented as ${service} ${SERVICES[service].version}`,
     );
-  if (method !== operation.method || !operation.path.test(path))
+  if (method !== verb || !pattern.test(path))
     problems.push(
-      `${action} is sent as ${method} ${path}, documented as ${operation.method} ${operation.path.source}`,
+      `${action} is sent as ${method} ${path}, documented as ${verb} ${pattern.source}`,
     );
   return problems;
+}
+
+/**
+ * The last field of the resource on which RAM checks an action, for bindings to the services
+ * below. A binding that asks for anything else asks for too much, or for something that does
+ * not help it.
+ * @param {string} action
+ * @param {{ target: string, project: string }} names
+ * @returns {string | undefined}
+ */
+export function grantedOn(action, { target, project }) {
+  const [service, operation] = action.split(":");
+  const rowOf = (table) =>
+    Object.values(table).find(({ needs }) => needs.startsWith(operation + " "))?.needs;
+  switch (service) {
+    case "kms":
+    case "cr":
+      return CHECKED_ON[operation]?.replaceAll(/\{\w+\}/g, target);
+    case "mns":
+      return rowOf(MNS)?.split(" ")[1].replaceAll("{}", target);
+    case "log":
+      return rowOf(SLS)
+        ?.split(" ")[1]
+        .replace("project", "project/" + project)
+        .replaceAll("{}", target);
+  }
+}
+
+/**
+ * The action RAM checks for an operation of the same services. A binding asks for no other.
+ * @param {string} service @param {string} operation @returns {string | undefined}
+ */
+export function permissionOf(service, operation) {
+  if (service === "kms" || service === "cr") return `${service}:${operation}`;
+  if (service === "mns") return "mns:" + MNS[operation]?.needs.split(" ")[0];
+  if (service === "sls") return "log:" + SLS[operation]?.needs.split(" ")[0];
 }
 
 /** Subresources of a bucket, and what each method on them does. An empty name is the bucket. */

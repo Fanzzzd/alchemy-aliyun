@@ -5,9 +5,15 @@ import { CurrentRuntimeContext, RuntimeContext } from "alchemy/RuntimeContext";
 import { Effect } from "effect";
 import { invalid, type AliyunValidationError } from "./Errors.js";
 
-/** The name a binding argument has in a binding label. */
-export const labelOf = (value: unknown, fallback: unknown): string =>
-  isResource(value) ? (value as ResourceLike).LogicalId : String(fallback);
+/**
+ * The name a target has in a binding label. A label stands for one grant, so `nameOf`
+ * has to tell apart what the grant does: it is the ACS resource name if there is one.
+ * A resource goes by its logical ID, since its attributes have no values yet.
+ */
+export const labelOf = <Reference extends object>(
+  target: ResourceLike | Reference,
+  nameOf: (reference: Reference) => string,
+): string => (isResource(target) ? target.LogicalId : nameOf(target as Reference));
 
 /** Apply `change` to a value that may still be a resource attribute. */
 export const mapInput = <A, B>(value: Input<A>, change: (value: A) => B): Input<B> =>

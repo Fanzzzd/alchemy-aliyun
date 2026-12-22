@@ -1,12 +1,26 @@
 // Runs the built package against a fake `fetch` and keeps every request it
 // sends. The package signs and routes them as it does in production: there is no
 // endpoint override, and nothing between the client and the wire is replaced.
+import * as Alchemist from "alchemy/Alchemist";
+import { AuthProvidersLive } from "alchemy/Auth/AuthProvider";
 import { Stack } from "alchemy/Stack";
 import { Stage } from "alchemy/Stage";
-import { Context, Effect, Layer, Redacted } from "effect";
+import { Context, Effect, Layer, Redacted, References } from "effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { z } from "zod";
-import { ACCOUNT, BUCKET, bindingOf, CALLS, OBJECT_PATH, RESOURCES, RPC } from "./scenarios.mjs";
+import { emulateServices } from "./services.mjs";
+import {
+  ACCOUNT,
+  BUCKET,
+  CALLS,
+  idOf,
+  KEY,
+  OBJECT_PATH,
+  RECEIPT,
+  RESOURCES,
+  RPC,
+  SECRETS,
+} from "./scenarios.mjs";
 
 /**
  * @typedef {import("./wire.mjs").WireRequest & {
@@ -34,8 +48,43 @@ export const identify = (accessKeyId) => PLACES.find((p) => p.accessKeyId === ac
 
 /** @param {Uint8Array} bytes */
 const textOf = (bytes) => new TextDecoder().decode(bytes);
+/** What the scenarios expect to find. */
+function furnish(services, region) {
+  for (const id of [KEY, "key-other"]) services.addKey(id);
+  const at = { search: "", headers: {} };
+  const secret = { SecretName: "audit-secret", VersionId: "1", SecretData: "text" };
+  const put = (path, body) => services.mns({ ...at, method: "PUT", path, body });
+  const post = (host, path, body) =>
+    services.sls({ ...at, method: "POST", host, path, body: JSON.stringify(body) });
+  const logs = `${region}.log.aliyuncs.com`;
+  const store = (logstoreName) => ({ logstoreName, ttl: 1, shardCount: 1 });
+  const answers = [
+    services.rpc("kms", "CreateSecret", secret),
+    // Not under the prefix of the stack that loads its secrets, or too deep under it.
+    ...["other-secret", "audit-nested/secret"].map((SecretName) =>
+      services.rpc("kms", "CreateSecret", { ...secret, SecretName }),
+    ),
+    services.rpc("cr", "CreateNamespace", {
+      InstanceId: "cri-audit",
+      NamespaceName: "audit-space",
+    }),
+    put("/queues/audit-queue", '<Queue xmlns="mns"></Queue>'),
+    put("/topics/audit-topic", '<Topic xmlns="mns"></Topic>'),
+    post(logs, "/", { projectName: "audit-project" }),
+    post("audit-project." + logs, "/logstores", store("audit-store")),
+    post("audit-project." + logs, "/logstores", store("audit-bare")),
+    post("audit-project." + logs, "/logstores/audit-store/index", { line: {} }),
+  ];
+  for (const { status, body } of answers)
+    if (status >= 300) throw new Error("The scenarios have nothing to work on: " + body);
+  const NextVisibleTime = Date.now() + 60_000;
+  for (const ReceiptHandle of [RECEIPT, RECEIPT])
+    services.queues.get("audit-queue").messages.push({ ReceiptHandle, NextVisibleTime });
+}
 /** Just enough of Alibaba Cloud to take the providers through a resource's life. */
 function fakeCloud(region) {
+  const services = emulateServices({ region, account: ACCOUNT });
+  furnish(services, region);
   const stored = new Map([
     [`${BUCKET}.oss-${region}.aliyuncs.com${OBJECT_PATH}`, { body: "text", headers: {} }],
   ]);
@@ -98,12 +147,44 @@ function fakeCloud(region) {
       etag: '"tag"',
     });
   };
-  return (request) => {
-    const action = request.headers["x-acs-action"];
+  const given = ({ status, body, headers }) => answer(body, status, headers);
+  return (request, from) => {
+    const { headers, host } = request;
+    if (headers["x-mns-version"]) return given(services.mns(request));
+    if (headers["x-log-apiversion"]) return given(services.sls(request));
+    const action = headers["x-acs-action"];
     if (!action) return oss(request);
-    return request.host.includes(".fc.") ? fc(request) : rpc(action, request.body);
+    const [service] = host.split(".");
+    // An operation on its own has the parameters of no real one.
+    if (services.has(service) && from.startsWith("Aliyun."))
+      return given(
+        services.rpc(
+          service,
+          action,
+          Object.fromEntries(new URLSearchParams(textOf(request.body))),
+        ),
+      );
+    return host.includes(".fc.") ? fc(request) : rpc(action, request.body);
   };
 }
+
+/** Run an effect with these variables, and none that whoever runs this has for Alibaba Cloud. */
+const withEnvironment = (variables) => (effect) =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => {
+      const before = { ...process.env };
+      for (const name of Object.keys(before))
+        if (name.startsWith("ALIBABA_CLOUD_")) delete process.env[name];
+      Object.assign(process.env, variables);
+      return before;
+    }),
+    () => effect,
+    (before) =>
+      Effect.sync(() => {
+        for (const name of Object.keys(variables)) delete process.env[name];
+        Object.assign(process.env, before);
+      }),
+  );
 
 /** @param {string} url @param {RequestInit} init @returns {Promise<Omit<Captured, "from" | "region" | "account">>} */
 async function onWire(url, init) {
@@ -141,7 +222,8 @@ export async function captureRequests(root, calls) {
       requests.push(captured);
       return captured;
     };
-    globalThis.fetch = async (url, init) => cloud(keep(await onWire(String(url), init ?? {})));
+    globalThis.fetch = async (url, init) =>
+      cloud(keep(await onWire(String(url), init ?? {})), from);
     const environment = root.AliyunEnvironment.layer({
       accessKeyId,
       accessKeySecret: Redacted.make(secret),
@@ -185,37 +267,58 @@ export async function captureRequests(root, calls) {
             yield* client.rpc(service, action, RPC.params, z.unknown());
           }),
         );
-      for (const [id, { create, update }] of Object.entries(RESOURCES)) {
-        const provider = registry.get(id);
-        const same = { id: "Audit", instanceId: "audit", bindings: [] };
-        const second = { ...create, ...update };
+      for (const [name, scenario] of Object.entries(RESOURCES)) {
+        const provider = registry.get(idOf(name));
+        const { instanceId = "audit", create, update, revive } = scenario;
+        const same = { id: "Audit", instanceId, bindings: [] };
         yield* attempt(
-          id,
+          name,
           Effect.gen(function* () {
-            const made = yield* provider.reconcile({ ...same, news: create });
-            const output = yield* provider.reconcile({
-              ...same,
-              news: second,
-              olds: create,
-              output: made,
-            });
-            yield* provider.read({ ...same, olds: second, output });
-            yield* provider.delete({ ...same, olds: second, output });
+            let olds = create;
+            let output = yield* provider.reconcile({ ...same, news: olds });
+            for (const change of [update].flat()) {
+              const news = { ...olds, ...change };
+              output = yield* provider.reconcile({ ...same, news, olds, output });
+              olds = news;
+            }
+            yield* provider.read({ ...same, olds, output });
+            yield* provider.delete({ ...same, olds, output });
+            if (!revive) return;
+            // What is only scheduled for its deletion comes back.
+            output = yield* provider.reconcile({ ...same, news: olds, olds, output });
+            yield* provider.delete({ ...same, olds, output });
           }),
         );
       }
+      // The secrets of a stack come before its providers, with the login of the environment.
+      const env = {
+        CI: "true",
+        ALIBABA_CLOUD_ACCESS_KEY_ID: accessKeyId,
+        ALIBABA_CLOUD_ACCESS_KEY_SECRET: secret,
+        ALIBABA_CLOUD_REGION_ID: region,
+        ...(token ? { ALIBABA_CLOUD_SECURITY_TOKEN: token } : {}),
+      };
+      for (const [name, { options }] of Object.entries(SECRETS))
+        yield* attempt(
+          name,
+          Effect.scoped(Layer.build(root.Secrets(options).layer)).pipe(
+            withEnvironment(env),
+            Effect.provideService(References.MinimumLogLevel, "Error"),
+            Effect.provide(Layer.merge(Alchemist.layer(), AuthProvidersLive)),
+          ),
+        );
       for (const [name, { to, request, sends, headers, presigned }] of Object.entries(CALLS))
         yield* attempt(
           name,
           Effect.gen(function* () {
-            const call = yield* registry.get(bindingOf(name))(...to, { versioned: true });
+            const call = yield* registry.get(idOf(name))(...to, { versioned: true });
             const result = yield* call(request);
             const [, method] = sends.split(" ");
             if (presigned) keep(yield* Effect.promise(() => onWire(result, { method, headers })));
           }),
         );
       for (const id of registry.keys())
-        if (/^Aliyun\.(?:FC|OSS)\./.test(id) && !RESOURCES[id] && !CALLS[id])
+        if (/^Aliyun\.(?:FC|OSS|KMS|MNS|SLS|CAS|CR)\./.test(id) && !RESOURCES[id] && !CALLS[id])
           problems.push(`scripts/lib/scenarios.mjs has no scenario for ${id}`);
     });
     try {

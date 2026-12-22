@@ -43,7 +43,8 @@ export interface Grant {
   on: "bucket" | "objects";
 }
 
-export const bucketLabel = (bucket: BucketTarget) => labelOf(bucket, bucket.bucketName);
+export const bucketLabel = (bucket: BucketTarget) =>
+  labelOf<BucketRef>(bucket, (ref) => ref.bucketName);
 /** One statement per grant, each naming only this bucket. */
 export const grantsOn = (bucket: BucketTarget, grants: readonly Grant[]) =>
   grants.map(({ action, on }): Input<RamPolicyStatement> => ({

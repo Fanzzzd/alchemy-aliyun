@@ -6,6 +6,11 @@ import { Effect } from "effect";
 
 /** The bucket, function or other target a binding is evaluated for. */
 export const TARGET = "audit-target";
+/** The project of a logstore, which its grants also have to name. */
+export const PROJECT = "audit-project";
+/** Fields that name a target. */
+const NAMES_TARGET = /Name$|^(?:keyId|instanceId)$/;
+const named = (name) => typeof name === "string" && NAMES_TARGET.test(name);
 /**
  * The values an option is tried with, besides not being there. The last one is
  * what an untyped caller gets from an environment variable: text that is truthy.
@@ -33,7 +38,7 @@ const combinations = (names) =>
 
 /**
  * An argument that remembers what was read from it, which tells a target from
- * options: a target has a `…Name`, and that is {@link TARGET}.
+ * options: a target has a `…Name` or an ID, and that is {@link TARGET}.
  * @param {Options} options
  */
 function argument(options) {
@@ -46,7 +51,7 @@ function argument(options) {
   const value = new Proxy(options, {
     get(_, name) {
       see(name);
-      return typeof name === "string" && name.endsWith("Name") ? TARGET : options[name];
+      return name === "projectName" ? PROJECT : named(name) ? TARGET : options[name];
     },
     has(_, name) {
       see(name);
@@ -62,7 +67,7 @@ function argument(options) {
   });
   return { value, read };
 }
-const isTarget = ({ read }) => [...read].some((name) => name.endsWith("Name"));
+const isTarget = ({ read }) => [...read].some(named);
 
 /**
  * Bind to a function that runs as a RAM role, with exactly the arguments in `given`.
