@@ -69,27 +69,36 @@ export const checked = <A>(check: () => A) =>
     catch: (e) =>
       e instanceof AliyunValidationError ? e : invalid(e instanceof Error ? e.message : String(e)),
   });
-const transient = ({ status, code }: Details, idempotent = false) => {
-  if (status === 0) return idempotent && code === "TransportError";
+/** Whether a request came too fast. Log Service and Message Service say so with a 403. */
+const isThrottled = ({ status, code }: Details) =>
+  status === 429 ||
+  code.startsWith("Throttling") ||
+  /^(?:QpsLimitExceeded|(?:Project|Shard)?(?:Read|Write)QuotaExceed)$/.test(code);
+const transient = (d: Details, idempotent = false) => {
+  const { status, code } = d;
+  // It may have taken effect, even if the server says that it came too fast.
+  if (d.uncertain && !idempotent) return false;
+  if (status === 0) return code === "TransportError";
+  if (isThrottled(d)) return true;
   if ([401, 403, 404, 409, 412].includes(status)) return false;
-  if (status === 429 || /^Throttling\b/.test(code)) return true;
   return (
     idempotent &&
     status !== 400 &&
     ([500, 502, 503, 504].includes(status) || code === "ServiceUnavailable")
   );
 };
+/** Codes for something that is not there, or already is, whatever their status. */
+const NOT_FOUND =
+    /(?:^|\.)NotFound$|^EntityNotExist\b|^(?:Project|LogStore|IndexConfig)NotExist$|_NOT_EXIST$|^DomainRecordNotBelongToUser$/i,
+  CONFLICT =
+    /^(?:EntityAlreadyExists|DeleteConflict)\b|^(?:Project|LogStore|Index)AlreadyExists?$|(?<!_NOT)_EXIST$/i;
 export function apiError(details: Details) {
   const d: Details = refuses(details.status) ? details : { ...details, uncertain: true };
-  if (
-    d.status === 404 ||
-    d.code === "DomainRecordNotBelongToUser" ||
-    /\.NotFound$|^EntityNotExist\b/i.test(d.code)
-  )
-    return new AliyunNotFoundError(d);
-  if ([409, 412].includes(d.status) || /^(EntityAlreadyExists|DeleteConflict)\b/.test(d.code))
-    return new AliyunConflictError(d);
-  if (d.status === 429 || d.code.startsWith("Throttling")) return new AliyunThrottledError(d);
+  if (isThrottled(d)) return new AliyunThrottledError(d);
+  // An unknown access key also answers 404. It says nothing about the resource.
+  if (/^InvalidAccessKeyId\b/.test(d.code)) return new AliyunApiError(d);
+  if (d.status === 404 || NOT_FOUND.test(d.code)) return new AliyunNotFoundError(d);
+  if ([409, 412].includes(d.status) || CONFLICT.test(d.code)) return new AliyunConflictError(d);
   return new AliyunApiError(d);
 }
 /**

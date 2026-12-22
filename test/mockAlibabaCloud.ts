@@ -2,8 +2,17 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { createHash, randomUUID } from "node:crypto";
 import { Redacted } from "effect";
 import { z } from "zod";
-import { hostsOf, OPERATIONS, ossOperation, protocolProblems } from "../scripts/lib/official.mjs";
-import { verifyAcs3, verifyOss4 } from "../scripts/lib/wire.mjs";
+import {
+  hostsOf,
+  mnsOperation,
+  operationOf,
+  ossOperation,
+  projectOf,
+  protocolProblems,
+  slsOperation,
+} from "../scripts/lib/official.mjs";
+import { emulateServices } from "../scripts/lib/services.mjs";
+import { verifyAcs3, verifyMns, verifyOss4, verifySls } from "../scripts/lib/wire.mjs";
 import { element as el, parseXml, many } from "../src/Protocol/xml.ts";
 import { ACCOUNT, mockRam, type Identity } from "./mockRam.ts";
 
@@ -63,6 +72,8 @@ function fail(
   res.writeHead(status);
   res.end(JSON.stringify({ Code, RequestId: "mock", Message, AccessDeniedDetail }));
 }
+/** A request as it arrived, and the host it was meant for. */
+type Wire = Parameters<typeof verifyMns>[0];
 /** What a running function gets: its event and the account's permissions of its role. */
 type Handler = (event: Buffer) => { body: string; errorType?: string };
 /** An answer to give instead of the real one. */
@@ -77,6 +88,8 @@ export interface Refusal {
 
 export async function mockAlibabaCloud() {
   const actions: string[] = [];
+  /** The hosts of the requests to Message Service and Log Service. */
+  const hosts: string[] = [];
   const buckets = new Map<string, Bucket>();
   const fc = new Map<string, Row>(),
     dns = new Map<string, Form>(),
@@ -109,6 +122,8 @@ export async function mockAlibabaCloud() {
     secret: randomUUID(),
   };
   const ram = mockRam(root, id);
+  /** KMS, Message Service, Log Service, certificates and Container Registry. */
+  const services = emulateServices({ region: REGION, account: ACCOUNT });
   const settings = {
     ignoreConditions: false,
     vpcRegion: "cn-hongkong",
@@ -821,23 +836,70 @@ export async function mockAlibabaCloud() {
     }
     return fail(res, 400, "UnexpectedAction");
   }
+  /** Send an answer the way its service writes it. */
+  const give = (res: ServerResponse, answer: ReturnType<typeof services.mns>) => {
+    res.writeHead(answer.status, answer.headers);
+    res.end(answer.body ?? undefined);
+  };
+  /** Requests to Message Service and Log Service, which name no operation. */
+  function rest(request: Wire, res: ServerResponse) {
+    const isMns = request.headers["x-mns-version"] !== undefined;
+    const service = isMns ? "mns" : "sls";
+    const place = { region: REGION, account: ACCOUNT };
+    const [problem] = protocolProblems(request, place);
+    if (problem) return give(res, services.failure(service, 400, "InvalidProtocol: " + problem));
+    const checked = (isMns ? verifyMns : verifySls)(request, ram.identify);
+    if ("error" in checked) return give(res, services.failure(service, 403, checked.error));
+    const project = projectOf(request.host, REGION);
+    const { needs } = isMns ? mnsOperation(request) : slsOperation({ ...request, project });
+    const permitted = needs.every(({ action, resource }) =>
+      allowed(
+        checked.signer,
+        action,
+        `acs:${isMns ? "mns" : "log"}:${REGION}:${ACCOUNT}:${resource}`,
+      ),
+    );
+    if (!permitted)
+      return give(res, services.failure(service, 403, isMns ? "AccessDenied" : "Unauthorized"));
+    give(res, isMns ? services.mns(request) : services.sls(request));
+  }
   const server = createServer(async (req, res) => {
     try {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk);
       const bytes = Buffer.concat(chunks);
       const url = new URL(req.url ?? "/", "http://localhost");
-      const action = String(req.headers["x-acs-action"] ?? "OSS");
+      const [path, search = ""] = (req.url ?? "/").split("?");
+      const method = req.method ?? "";
+      // Every request arrives at this server. Those whose host says more than the service name it.
+      const host = String(req.headers["x-forwarded-host"] ?? "");
+      const wire = { method, host, path, search, headers: req.headers, body: bytes };
+      const named = req.headers["x-acs-action"];
+      const isRest = !named && host !== "";
+      if (isRest) hosts.push(host);
+      const action = isRest ? operationOf(wire, REGION).operation : String(named ?? "OSS");
       actions.push(action);
       const fault = faults.get(action)?.shift();
+      if (fault === "stall") {
+        stalled.resolve();
+        return;
+      }
       if (fault === "disconnect") {
         req.socket.destroy();
         return;
       }
+      // Each of these services has its own way to write a refusal.
+      const refusing = isRest
+        ? req.headers["x-mns-version"]
+          ? "mns"
+          : "sls"
+        : req.headers["x-acs-version"] === "2018-12-01" && "cr";
       const answer = () =>
-        typeof fault === "object"
-          ? fail(res, fault.status, fault.code, fault.message, fault.detail)
-          : res.end("<html>");
+        typeof fault === "object" && refusing
+          ? give(res, services.failure(refusing, fault.status, fault.code))
+          : typeof fault === "object"
+            ? fail(res, fault.status, fault.code, fault.message, fault.detail)
+            : res.end("<html>");
       if (fault === "garbled" || (typeof fault === "object" && fault.applied)) {
         // Handle the request, and put this in the place of its answer.
         const end = () => {
@@ -854,9 +916,7 @@ export async function mockAlibabaCloud() {
           fault,
           fault === 429 ? "Throttling.Test" : fault >= 500 ? "ServiceUnavailable" : "BadRequest",
         );
-      const [path, search = ""] = (req.url ?? "/").split("?");
-      const method = req.method ?? "";
-      const wire = { method, host: "", path, search, headers: req.headers, body: bytes };
+      if (isRest) return rest(wire, res);
       if (action === "OSS") {
         const checked = verifyOss4(wire, REGION, ram.identify);
         if ("error" in checked) return fail(res, 403, checked.error);
@@ -865,18 +925,14 @@ export async function mockAlibabaCloud() {
           return fail(res, 400, "InvalidDigest");
         return oss(req, res, url, bytes, checked.signer);
       }
-      const service = OPERATIONS.get(action)?.service;
-      if (!service) return fail(res, 400, "UndocumentedOperation");
+      const { service } = operationOf(wire, REGION);
       const region = service === "vpc" ? settings.vpcRegion : REGION;
-      // Every request arrives at this server. Its signature says which host it was meant for.
-      const [host] = hostsOf(service, region, ACCOUNT);
-      const [problem] = protocolProblems(
-        { method, host, path, headers: req.headers },
-        { region, account: ACCOUNT },
-      );
+      // The signature says which host a request was meant for.
+      const [meant] = hostsOf(service, region, ACCOUNT);
+      const [problem] = protocolProblems({ ...wire, host: meant }, { region, account: ACCOUNT });
       if (problem) return fail(res, 400, "InvalidProtocol", problem);
       const token = req.headers["x-acs-security-token"];
-      const checked = verifyAcs3({ ...wire, host }, (accessKeyId) => {
+      const checked = verifyAcs3({ ...wire, host: meant }, (accessKeyId) => {
         const known = ram.identify(accessKeyId);
         // The deployer may add a token to the account's key. Every other caller has exactly one.
         return known?.kind === "account" && token ? { ...known, token: String(token) } : known;
@@ -893,6 +949,15 @@ export async function mockAlibabaCloud() {
         return roa(action, url, body ? json.parse(JSON.parse(body)) : {}, res, method);
       }
       const form = Object.fromEntries(new URLSearchParams(body));
+      if (services.has(service)) {
+        const permitted = services
+          .needsOf(service, action, form)
+          .every((need) =>
+            allowed(identity, need.action, `acs:${service}:${REGION}:${ACCOUNT}:${need.resource}`),
+          );
+        if (!permitted) return fail(res, 403, "Forbidden.NoPermission");
+        return give(res, services.rpc(service, action, form));
+      }
       const resource = action === "AssumeRole" ? form.RoleArn : `acs:${service}:*:${ACCOUNT}:*`;
       if (action !== "GetCallerIdentity" && !allowed(identity, service + ":" + action, resource))
         return fail(res, 403, "NoPermission");
@@ -915,7 +980,9 @@ export async function mockAlibabaCloud() {
   };
   return {
     actions,
+    hosts,
     ram,
+    services,
     decisions,
     handlers,
     invocations,

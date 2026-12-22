@@ -39,4 +39,15 @@ export const endpointHost = {
   sts: (r: string) => `sts.${r}.aliyuncs.com`,
   /** Resource Access Management is global: one host serves every region. */
   ram: () => "ram.aliyuncs.com",
+  /** Key Management Service, by region. It also serves Secrets Manager. */
+  kms: (r: string) => `kms.${r}.aliyuncs.com`,
+  /** Certificate Management Service. The central host serves every region. */
+  cas: () => "cas.aliyuncs.com",
+  /** Container Registry Enterprise Edition, by region. */
+  cr: (r: string) => `cr.${r}.aliyuncs.com`,
+  /** Message Service. Every account has its own host in a region, and `internal` stays inside it. */
+  mns: (accountId: string, r: string, internal = false) =>
+    `${accountId}.mns.${r}${internal ? "-internal" : ""}.aliyuncs.com`,
+  /** Simple Log Service. A project is a subdomain, and the host without one creates projects. */
+  sls: (r: string, project?: string) => `${project ? project + "." : ""}${r}.log.aliyuncs.com`,
 };

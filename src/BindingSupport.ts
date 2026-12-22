@@ -5,15 +5,33 @@ import { CurrentRuntimeContext, RuntimeContext } from "alchemy/RuntimeContext";
 import { Effect } from "effect";
 import { invalid, type AliyunValidationError } from "./Errors.js";
 
-/** The name a binding argument has in a binding label. */
-export const labelOf = (value: unknown, fallback: unknown): string =>
-  isResource(value) ? (value as ResourceLike).LogicalId : String(fallback);
+/**
+ * The name a target has in a binding label. A label stands for one grant, so `nameOf`
+ * has to tell apart what the grant does: it is the ACS resource name if there is one.
+ * A resource goes by its logical ID, since its attributes have no values yet.
+ */
+export const labelOf = <Reference extends object>(
+  target: ResourceLike | Reference,
+  nameOf: (reference: Reference) => string,
+): string => (isResource(target) ? target.LogicalId : nameOf(target as Reference));
 
 /** Apply `change` to a value that may still be a resource attribute. */
 export const mapInput = <A, B>(value: Input<A>, change: (value: A) => B): Input<B> =>
   Output.isOutput(value)
     ? (Output.map(value as Output.Output<A>, change) as Input<B>)
     : change(value as A);
+
+/** The same for two values. */
+export const mapInputs = <A, B, C>(
+  first: Input<A>,
+  second: Input<B>,
+  change: (first: A, second: B) => C,
+): Input<C> =>
+  Output.isOutput(first) || Output.isOutput(second)
+    ? (Output.map(Output.all(Output.asOutput(first as A), Output.asOutput(second as B)), ([a, b]) =>
+        change(a as A, b as B),
+      ) as Input<C>)
+    : change(first as A, second as B);
 
 /**
  * Read a value at request time that is a resource attribute at deploy time.

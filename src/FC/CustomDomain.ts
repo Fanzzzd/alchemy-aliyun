@@ -23,6 +23,7 @@ const schema = z.object({
 });
 export type CustomDomainProps = Omit<z.infer<typeof schema>, "certConfig"> & {
   region?: string;
+  /** The certificate for HTTPS. An `Aliyun.CAS.Certificate` fits as it is. */
   certConfig?: {
     certName: string;
     certificate: string;
@@ -75,7 +76,9 @@ export const domainProvider = provider(CustomDomain, (client) => ({
       const payload = {
         ...fields,
         certConfig: certConfig && {
-          ...certConfig,
+          // A certificate resource has more attributes, which FC does not know.
+          certName: certConfig.certName,
+          certificate: certConfig.certificate,
           privateKey: Redacted.value(certConfig.privateKey),
         },
       };

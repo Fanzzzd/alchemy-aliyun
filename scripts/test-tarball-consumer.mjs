@@ -116,29 +116,48 @@ import * as Alchemist from "alchemy-aliyun/Alchemist";
 import * as Arn from "alchemy-aliyun/Arn";
 import * as Bindings from "alchemy-aliyun/Bindings";
 import * as RAM from "alchemy-aliyun/RAM";
+import * as KMS from "alchemy-aliyun/KMS";
+import * as MNS from "alchemy-aliyun/MNS";
+import * as SLS from "alchemy-aliyun/SLS";
+import * as CAS from "alchemy-aliyun/CAS";
+import * as CR from "alchemy-aliyun/CR";
 import manifest from "alchemy-aliyun/package.json" with { type: "json" };
-import { Effect } from "effect";
+import { Effect, Layer, Redacted } from "effect";
 
 export const stack = Alchemy.Stack(
   "smoke",
   {
     providers: Aliyun.providers(),
     state: StateStore.state({ autoBootstrap: false }),
+    secrets: [Aliyun.Secrets(({ stage }) => ({ prefix: "smoke/" + stage + "/" }))],
   },
   Effect.gen(function* () {
     const bucket = yield* OSS.Bucket("Bucket", { region: "cn-hongkong" });
     const role = yield* RAM.Role("Role", { trustService: "fc.aliyuncs.com" });
+    const secret = yield* KMS.Secret("Secret", { secretData: Redacted.make("smoke") });
+    const queue = yield* MNS.Queue("Queue", {});
+    const project = yield* SLS.Project("Logs", {});
+    const store = yield* SLS.Logstore("Store", { projectName: project.projectName });
     const app = yield* FC.Function(
       "App",
       Effect.gen(function* () {
         yield* OSS.GetObject(bucket);
+        yield* KMS.GetSecretValue(secret);
+        yield* MNS.SendMessage(queue, { internal: true });
+        yield* SLS.PutLogs(store);
+        yield* CR.GetAuthorizationToken({ instanceId: "cri-smoke" });
         return {
           runtime: "nodejs22" as const,
           handler: "index.handler",
           code: { zipFile: "" },
           ramRole: role,
+          logConfig: { project: store.projectName, logstore: store.logstoreName },
         };
-      }).pipe(Effect.provide(OSS.GetObjectHttp)),
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(OSS.GetObjectHttp, KMS.bindings, MNS.bindings, SLS.bindings, CR.bindings),
+        ),
+      ),
     );
     return { bucket: bucket.bucketName, app: app.arn };
   }),
@@ -163,6 +182,7 @@ if (RDS.ServerlessPostgres !== Aliyun.RDS.ServerlessPostgres) {
   throw new Error("RDS mismatch");
 }
 if (RAM.Role !== Aliyun.RAM.Role) throw new Error("RAM mismatch");
+if (CAS.Certificate !== Aliyun.CAS.Certificate) throw new Error("CAS mismatch");
 if (Arn.ossArn !== Aliyun.Arn.ossArn) throw new Error("Arn mismatch");
 if (Bindings.Bind !== Aliyun.AliyunBindings.Bind) throw new Error("Bindings mismatch");
 if (Alchemist.stateLifecycle !== Aliyun.Alchemist.stateLifecycle) {
@@ -210,6 +230,11 @@ import * as Alchemist from "alchemy-aliyun/Alchemist";
 import * as Arn from "alchemy-aliyun/Arn";
 import * as Bindings from "alchemy-aliyun/Bindings";
 import * as RAM from "alchemy-aliyun/RAM";
+import * as KMS from "alchemy-aliyun/KMS";
+import * as MNS from "alchemy-aliyun/MNS";
+import * as SLS from "alchemy-aliyun/SLS";
+import * as CAS from "alchemy-aliyun/CAS";
+import * as CR from "alchemy-aliyun/CR";
 import manifest from "alchemy-aliyun/package.json" with { type: "json" };
 
 const assertions = [
@@ -221,6 +246,13 @@ const assertions = [
   OSS.GetObject === Aliyun.OSS.GetObject,
   OSS.bindings === Aliyun.OSS.bindings,
   RAM.Role === Aliyun.RAM.Role,
+  KMS.Secret === Aliyun.KMS.Secret,
+  KMS.bindings === Aliyun.KMS.bindings,
+  MNS.Queue === Aliyun.MNS.Queue,
+  SLS.Logstore === Aliyun.SLS.Logstore,
+  CAS.Certificate === Aliyun.CAS.Certificate,
+  CR.Repository === Aliyun.CR.Repository,
+  Aliyun.Secrets({ prefix: "smoke/" }) instanceof Aliyun.AliyunSecretsProvider,
   Arn.ossArn === Aliyun.Arn.ossArn,
   Bindings.Bind === Aliyun.AliyunBindings.Bind,
   Alchemist.stateLifecycle === Aliyun.Alchemist.stateLifecycle,
@@ -228,6 +260,8 @@ const assertions = [
   StateStore.state === Aliyun.state,
   Protocol.signAcs3Request === Aliyun.signAcs3Request,
   Protocol.signOss4Request === Aliyun.signOss4Request,
+  Protocol.signMnsRequest === Aliyun.signMnsRequest,
+  Protocol.signSlsRequest === Aliyun.signSlsRequest,
 ];
 if (!assertions.every(Boolean)) {
   throw new Error("Runtime tarball export assertions failed");

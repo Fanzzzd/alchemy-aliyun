@@ -6,6 +6,7 @@ import { attribute, labelOf } from "../BindingSupport.js";
 import { invalid, type AliyunError } from "../Errors.js";
 import {
   InvokeFunction,
+  type FunctionRef,
   type FunctionTarget,
   type InvokeFunctionRequest,
   type InvokeFunctionResult,
@@ -19,7 +20,7 @@ export const InvokeFunctionHttp = Layer.effect(
   Effect.gen(function* () {
     const bind = yield* AliyunBindings.Bind;
     return Effect.fn(function* (fn: FunctionTarget) {
-      const label = labelOf(fn, fn.functionName);
+      const label = labelOf<FunctionRef>(fn, (ref) => ref.arn ?? ref.functionName);
       const functionName = yield* attribute<string>(fn.functionName);
       const functionRegion = yield* attribute<string | undefined>(fn.region);
       const resolve = yield* AliyunBindings.makeClientResolver;

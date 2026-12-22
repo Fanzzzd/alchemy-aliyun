@@ -1,7 +1,7 @@
 {
   "name": "alchemy-aliyun",
   "version": "0.1.0",
-  "description": "Alibaba Cloud (Aliyun) provider for Alchemy v2 and Effect v4: OSS, RAM, VPC, RDS Serverless PostgreSQL, Function Compute 3.0 and AliDNS, least-privilege runtime bindings, and encrypted OSS state.",
+  "description": "Alibaba Cloud (Aliyun) provider for Alchemy v2 and Effect v4: OSS, RAM, VPC, RDS Serverless PostgreSQL, Function Compute 3.0, AliDNS, KMS, Message Service, Log Service, certificates and Container Registry, least-privilege runtime bindings, and encrypted OSS state.",
   "type": "module",
   "license": "MIT",
   "author": "Fanzzzd (https://github.com/Fanzzzd)",
@@ -18,6 +18,11 @@
     "rds",
     "function-compute",
     "alidns",
+    "kms",
+    "secrets",
+    "mns",
+    "sls",
+    "container-registry",
     "vpc",
     "least-privilege"
   ],
@@ -82,6 +87,26 @@
     "./RDS": {
       "types": "./dist/RDS/index.d.ts",
       "import": "./dist/RDS/index.js"
+    },
+    "./KMS": {
+      "types": "./dist/KMS/index.d.ts",
+      "import": "./dist/KMS/index.js"
+    },
+    "./MNS": {
+      "types": "./dist/MNS/index.d.ts",
+      "import": "./dist/MNS/index.js"
+    },
+    "./SLS": {
+      "types": "./dist/SLS/index.d.ts",
+      "import": "./dist/SLS/index.js"
+    },
+    "./CAS": {
+      "types": "./dist/CAS/index.d.ts",
+      "import": "./dist/CAS/index.js"
+    },
+    "./CR": {
+      "types": "./dist/CR/index.d.ts",
+      "import": "./dist/CR/index.js"
     },
     "./StateStore": {
       "types": "./dist/StateStore/index.d.ts",

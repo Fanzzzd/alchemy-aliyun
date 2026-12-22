@@ -3,6 +3,7 @@
 import { describe, expect, it } from "vitest";
 import { Effect } from "effect";
 import { ossOperation } from "../scripts/lib/official.mjs";
+import { emulateServices } from "../scripts/lib/services.mjs";
 import * as Aliyun from "../src/index.ts";
 import { inCloud, nodeFunction, type World } from "./world.ts";
 
@@ -107,6 +108,54 @@ describe("ossOperation", () => {
     ],
   ])("refuses %s", (_, request) => {
     expect(() => describeRequest(request)).toThrow(/Unknown OSS request|Unreadable/);
+  });
+});
+
+describe("needsOf", () => {
+  const services = emulateServices({ region: "cn-hongkong", account: "1" });
+  services.addKey("key-1");
+  services.rpc("kms", "CreateAlias", { AliasName: "alias/app", KeyId: "key-1" });
+  const value = { VersionId: "1", SecretData: "a" };
+  services.rpc("kms", "CreateSecret", { ...value, SecretName: "plain" });
+  services.rpc("kms", "CreateSecret", {
+    ...value,
+    SecretName: "sealed",
+    EncryptionKeyId: "alias/app",
+  });
+  it.each<[string, Record<string, string>, string[]]>([
+    ["Encrypt", { KeyId: "key-1" }, ["kms:Encrypt key/key-1"]],
+    ["Encrypt", { KeyId: "alias/app" }, ["kms:Encrypt key/key-1"]],
+    ["GenerateDataKey", { KeyId: "alias/app" }, ["kms:GenerateDataKey key/key-1"]],
+    ["DescribeKey", { KeyId: "alias/app" }, ["kms:DescribeKey key/key-1"]],
+    ["Encrypt", { KeyId: "alias/gone" }, ["kms:Encrypt key/alias/gone"]],
+    [
+      "UpdateAlias",
+      { AliasName: "alias/app", KeyId: "key-2" },
+      ["kms:UpdateAlias alias/app", "kms:UpdateAlias key/key-2"],
+    ],
+    ["GetSecretValue", { SecretName: "plain" }, ["kms:GetSecretValue secret/plain"]],
+    ["PutSecretValue", { SecretName: "plain" }, ["kms:PutSecretValue secret/plain"]],
+    [
+      "GetSecretValue",
+      { SecretName: "sealed" },
+      ["kms:GetSecretValue secret/sealed", "kms:Decrypt key/key-1"],
+    ],
+    [
+      "PutSecretValue",
+      { SecretName: "sealed" },
+      ["kms:PutSecretValue secret/sealed", "kms:GenerateDataKey key/key-1"],
+    ],
+    ["DescribeSecret", { SecretName: "sealed" }, ["kms:DescribeSecret secret/sealed"]],
+    ["DeleteSecret", { SecretName: "sealed" }, ["kms:DeleteSecret secret/sealed"]],
+    [
+      "CreateSecret",
+      { SecretName: "new", EncryptionKeyId: "alias/app" },
+      ["kms:CreateSecret *", "kms:GenerateDataKey key/key-1"],
+    ],
+    ["CreateSecret", { SecretName: "new" }, ["kms:CreateSecret *"]],
+  ])("derives what %s of %j needs", (action, form, needs) => {
+    const found = services.needsOf("kms", action, form);
+    expect(found.map((need) => `${need.action} ${need.resource}`)).toEqual(needs);
   });
 });
 

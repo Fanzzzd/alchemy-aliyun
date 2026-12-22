@@ -4,7 +4,7 @@ import { deepEqual, isResolved } from "alchemy/Diff";
 import { envStrings } from "alchemy/RuntimeContext";
 import { Effect, Option, Redacted } from "effect";
 import { z } from "zod";
-import { parseAcsArn, ramArn } from "../Arn.js";
+import { parseAcsArn, ramArn, slsArn } from "../Arn.js";
 import { physical, provider, optional, replacement, withBindings } from "../Lifecycle.js";
 import { AliyunApiError, checked, invalid, poll } from "../Errors.js";
 import { whilePropagating } from "../Propagation.js";
@@ -63,6 +63,18 @@ export interface FunctionProps {
   environmentVariables?: Record<string, string | Redacted.Redacted<string>>;
   vpcConfig?: { vpcId: string; vSwitchIds: string[]; securityGroupId: string };
   internetAccess?: boolean;
+  /**
+   * Where the output of the function goes, such as an `Aliyun.SLS.Logstore`:
+   *
+   * ```ts
+   * logConfig: { project: store.projectName, logstore: store.logstoreName }
+   * ```
+   *
+   * Function Compute writes it as the function's role. A role that takes the permissions
+   * of bindings, or that Alchemy creates because the function declares none, also gets
+   * `log:PostLogStoreLogs` on this logstore. A declared role without bindings stays as it
+   * is, so it has to allow that itself.
+   */
   logConfig?: {
     project: string;
     logstore: string;
@@ -237,6 +249,20 @@ export const functionProvider = provider(Function, (client) => ({
       if (news.role && news.ramRole)
         return yield* invalid("Set either role or ramRole on a function");
       const statements = bindings.flatMap((b) => b.data.policyStatements ?? []);
+      const { logConfig } = news;
+      // Empty names are how Function Compute writes that there is no log.
+      if (logConfig?.logstore && (statements.length || !(news.role || news.ramRole)))
+        statements.push({
+          Effect: "Allow",
+          Action: ["log:PostLogStoreLogs"],
+          Resource: [
+            slsArn(
+              c.region,
+              yield* c.accountId,
+              `project/${logConfig.project}/logstore/${logConfig.logstore}`,
+            ),
+          ],
+        });
       const previous = output?.ramBinding;
       let ramBinding: Attributes["ramBinding"];
       if (statements.length) {

@@ -51,6 +51,8 @@ const INVOKE = "src/FC/InvokeFunctionHttp.ts";
 const CLIENT = "src/Protocol/client.ts";
 const BINDING = "src/OSS/BindingHttp.ts";
 const COPY = "src/OSS/CopyObjectHttp.ts";
+const MNS = "src/Protocol/mns.ts";
+const SLS = "src/Protocol/sls.ts";
 /** Give every OSS binding a wildcard, put together so that no text shows it, on one condition. */
 const wideWhen = (condition: string): Change => ({
   path: BINDING,
@@ -257,6 +259,216 @@ const mutations: Record<
       ],
     ],
     [
+      "a KMS binding that may also open what it closes",
+      [
+        {
+          path: "src/KMS/EncryptHttp.ts",
+          from: 'Action: ["kms:Encrypt"]',
+          to: 'Action: ["kms:Encrypt", "kms:Decrypt"]',
+        },
+      ],
+      ["Aliyun.KMS.Encrypt asks for kms:Decrypt, which its requests do not need"],
+    ],
+    [
+      "a batch of messages that asks for an action of its own",
+      [
+        {
+          path: "src/MNS/BatchSendMessageHttp.ts",
+          from: 'Action: ["mns:SendMessage"]',
+          to: 'Action: ["mns:BatchSendMessage"]',
+        },
+      ],
+      [
+        "Aliyun.MNS.BatchSendMessage asks for mns:BatchSendMessage, which its requests do not need",
+        "Aliyun.MNS.BatchSendMessage does not ask for mns:SendMessage, which its requests need",
+      ],
+    ],
+    [
+      "bindings on every secret instead of the one they name",
+      [
+        {
+          path: "src/KMS/api.ts",
+          from: '"secret/" + String(secret.secretName)',
+          to: '"secret/" + String(secret.secretName && "*")',
+        },
+      ],
+      [
+        'Aliyun.KMS.GetSecretValue asks for kms:GetSecretValue on "acs:kms:*:*:secret/*"',
+        'Aliyun.KMS.PutSecretValue asks for kms:PutSecretValue on "acs:kms:*:*:secret/*"',
+      ],
+    ],
+    [
+      "bindings on a queue instead of its messages",
+      [
+        {
+          path: "src/MNS/api.ts",
+          from: 'queue.arn ?? mnsArn("*", "*", "/queues/"',
+          to: 'queue.arn ?? mnsArn("*", "*", "queues/"',
+        },
+      ],
+      [
+        'Aliyun.MNS.SendMessage asks for mns:SendMessage on "acs:mns:*:*:queues/',
+        'Aliyun.MNS.ReceiveMessage asks for mns:ReceiveMessage on "acs:mns:*:*:queues/',
+        'Aliyun.MNS.DeleteMessage asks for mns:DeleteMessage on "acs:mns:*:*:queues/',
+      ],
+    ],
+    [
+      "bindings on every logstore of a project",
+      [
+        {
+          path: "src/SLS/api.ts",
+          from: "logstoreResource(String(store.projectName), String(store.logstoreName))",
+          to: 'logstoreResource(String(store.projectName), String(store.logstoreName && "*"))',
+        },
+      ],
+      [
+        /Aliyun\.SLS\.PutLogs asks for log:PostLogStoreLogs on "acs:log:\*:\*:project\/[\w-]+\/logstore\/\*"/,
+        /Aliyun\.SLS\.GetLogs asks for log:GetLogStoreLogs on /,
+      ],
+    ],
+    [
+      "a wildcard for a queue inside a VPC",
+      [
+        {
+          path: "src/MNS/PublishMessageHttp.ts",
+          from: 'Action: ["mns:PublishMessage"],',
+          to: 'Action: [internal ? ["mns", "*"].join(":") : "mns:PublishMessage"],',
+        },
+      ],
+      [
+        /PublishMessageHttp\.ts:\d+ has a grant that is not written out: Action/,
+        'Aliyun.MNS.PublishMessage asks for the action "mns:*" with internal: true',
+      ],
+    ],
+    [
+      "an endpoint option that counts as on when it is text, and widens a grant",
+      [
+        {
+          path: "src/MNS/ReceiveMessageHttp.ts",
+          from: "Resource: [queueMessagesArn(queue)],",
+          to: 'Resource: [options.internal ? "*" : queueMessagesArn(queue)],',
+        },
+      ],
+      [
+        'Aliyun.MNS.ReceiveMessage asks for mns:ReceiveMessage on "*" with internal: true',
+        'Aliyun.MNS.ReceiveMessage does not treat an option like a missing one when it is not true, with internal: "false"',
+      ],
+    ],
+    [
+      "a registry login for every instance",
+      [
+        {
+          path: "src/CR/GetAuthorizationTokenHttp.ts",
+          from: "Resource: [instanceArn(instance)],",
+          to: 'Resource: ["*"],',
+        },
+      ],
+      [
+        /GetAuthorizationTokenHttp\.ts:\d+ grants too much or hides it/,
+        'Aliyun.CR.GetAuthorizationToken asks for cr:GetAuthorizationToken on "*"',
+      ],
+    ],
+    [
+      "a key, a function and a registry in any region and account, although each says where it is",
+      [
+        {
+          path: "src/KMS/api.ts",
+          from: 'key.arn ?? kmsArn("*", "*", "key/" + String(key.keyId));',
+          to: 'kmsArn("*", "*", "key/" + String(key.keyId));',
+        },
+        { path: INVOKE, from: "fn.arn ?? fcArn(", to: "fcArn(" },
+        { path: "src/CR/api.ts", from: "target.instanceArn ?? crArn(", to: "crArn(" },
+      ],
+      [
+        ...["Encrypt", "Decrypt", "GenerateDataKey"].map(
+          (name) =>
+            `Aliyun.KMS.${name} asks for kms:${name} on "acs:kms:*:*:key/audit-target" for a target with its resource name`,
+        ),
+        'Aliyun.FC.InvokeFunction asks for fc:InvokeFunction on "acs:fc:*:*:functions/audit-target" for a target with its resource name',
+        'Aliyun.CR.GetAuthorizationToken asks for cr:GetAuthorizationToken on "acs:cr:*:*:instance/audit-target" for a target with its resource name',
+      ],
+    ],
+    [
+      "a topic in any region, and a logstore in any account",
+      [
+        {
+          path: "src/MNS/api.ts",
+          from: '"/topics/" + String(topic.topicName)),\n    (arn) => arn + "/messages",',
+          to: '"/topics/" + String(topic.topicName)),\n    (arn) => arn.replace(/^acs:mns:[^:]+/, "acs:mns:*") + "/messages",',
+        },
+        {
+          path: "src/SLS/api.ts",
+          from: "store.arn ??\n",
+          to: '(typeof store.arn === "string"\n    ? store.arn.replace(/:\\d+:project/, ":*:project")\n    : store.arn) ??\n',
+        },
+      ],
+      [
+        'Aliyun.MNS.PublishMessage asks for mns:PublishMessage on "acs:mns:*:1234567890:/topics/audit-target/messages" for a target with its resource name',
+        'Aliyun.SLS.PutLogs asks for log:PostLogStoreLogs on "acs:log:audit-region:*:project/audit-project/logstore/audit-target" for a target with its resource name',
+      ],
+    ],
+    [
+      "the key of a secret in any region or account",
+      [
+        {
+          path: "src/KMS/api.ts",
+          from: "acsArn({ ...parseAcsArn(arn), resource:",
+          to: 'acsArn({ ...parseAcsArn(arn), region: "*", accountId: "*", resource:',
+        },
+      ],
+      [
+        'Aliyun.KMS.GetSecretValue asks for kms:Decrypt on "acs:kms:*:*:key/audit-secret-key" for a secret with its resource name and a key of its own',
+        'Aliyun.KMS.PutSecretValue asks for kms:GenerateDataKey on "acs:kms:*:*:key/audit-secret-key" for a secret with its resource name and a key of its own',
+      ],
+    ],
+    [
+      "every key for a secret that has one of its own",
+      [
+        {
+          path: "src/KMS/api.ts",
+          from: 'resource: "key/" + (idOf(String(key)) ?? key) }),',
+          to: 'resource: "key/" + (key && "*") }),',
+        },
+      ],
+      [
+        'Aliyun.KMS.GetSecretValue asks for kms:Decrypt on "acs:kms:*:*:key/*" for a secret with a key of its own',
+        'Aliyun.KMS.PutSecretValue asks for kms:GenerateDataKey on "acs:kms:audit-region:1234567890:key/*" for a secret with its resource name and a key of its own',
+      ],
+    ],
+    [
+      "a permission on a key for a secret that has none of its own",
+      [
+        {
+          path: "src/KMS/api.ts",
+          from: 'return typeof secret.encryptionKeyId === "string" && secret.encryptionKeyId !== "";',
+          to: "return true;",
+        },
+      ],
+      [
+        "Aliyun.KMS.GetSecretValue asks for kms:Decrypt, which its requests do not need",
+        "Aliyun.KMS.PutSecretValue asks for kms:GenerateDataKey, which its requests do not need",
+      ],
+    ],
+    [
+      "a secret whose key is left out",
+      [
+        {
+          path: "src/KMS/api.ts",
+          from: 'return typeof secret.encryptionKeyId === "string" && secret.encryptionKeyId !== "";',
+          to: "return false;",
+        },
+      ],
+      [
+        "Aliyun.KMS.GetSecretValue does not ask for kms:Decrypt, which its requests need for a secret with a key of its own",
+        "Aliyun.KMS.PutSecretValue does not ask for kms:GenerateDataKey, which its requests need for a secret with a key of its own",
+      ],
+    ],
+    [
+      "a binding that is not among the layers of its service",
+      [{ path: "src/MNS/index.ts", from: 'export * from "./DeleteMessageHttp.js";\n', to: "" }],
+      ["src/MNS/index.ts does not export DeleteMessageHttp"],
+    ],
+    [
       "an exported resource without a registration or a test",
       [
         {
@@ -327,6 +539,9 @@ export const Hidden = declare<Resource<"Aliyun.FC.Hidden", {}, {}>>("Aliyun.FC.H
         ["sts", "2015-04-01", "AssumeRole"],
         ["ram", "2015-05-01", "GetGroup"],
         ["fc", "2023-03-30", "InvokeFunction"],
+        ["kms", "2016-01-20", "DescribeKey"],
+        ["cas", "2020-04-07", "UploadUserCertificate"],
+        ["cr", "2018-12-01", "CreateNamespace"],
       ] as const
     ).map(([service, version, action]): (typeof mutations)["audit-protocol"][number] => [
       `the version "1999-01-01" for ${service} alone`,
@@ -352,8 +567,8 @@ export const Hidden = declare<Resource<"Aliyun.FC.Hidden", {}, {}>>("Aliyun.FC.H
       [
         {
           path: CLIENT,
-          from: '"https://" + host)',
-          to: '"https://" + host.replace("ram", "ims"))',
+          from: '"https://" + host) +\n            request.path +',
+          to: '"https://" + host.replace("ram", "ims")) +\n            request.path +',
         },
       ],
       [
@@ -523,6 +738,157 @@ export const Hidden = declare<Resource<"Aliyun.FC.Hidden", {}, {}>>("Aliyun.FC.H
       [
         /Aliyun\.FC\.InvokeFunction for later in cn-hongkong sends the headers .*documented as .*"Async"/,
       ],
+    ],
+    [
+      "another version of Message Service",
+      [{ path: MNS, from: '"x-mns-version": "2015-06-06"', to: '"x-mns-version": "2014-07-08"' }],
+      ["SendMessage uses API version 2014-07-08, documented as mns 2015-06-06"],
+    ],
+    [
+      "another version of Log Service",
+      [{ path: SLS, from: '"x-log-apiversion": "0.6.0"', to: '"x-log-apiversion": "0.5.0"' }],
+      ["PutLogs uses API version 0.5.0, documented as sls 0.6.0"],
+    ],
+    [
+      "an MNS signature that leaves the query out",
+      [{ path: MNS, from: 'r.path + (query ? "?" + query : "")', to: "r.path" }],
+      [
+        "Aliyun.MNS.DeleteMessage in cn-hongkong is not signed as documented: SignatureDoesNotMatch",
+      ],
+    ],
+    [
+      "an SLS signature of the query in percent encoding",
+      [
+        {
+          path: SLS,
+          from: 'r.path + (signed ? "?" + signed : "")',
+          to: 'r.path + (signed && "?" + encodeURIComponent(signed))',
+        },
+      ],
+      [
+        "Aliyun.SLS.Project with every property in cn-hongkong is not signed as documented: SignatureDoesNotMatch",
+      ],
+    ],
+    [
+      "logs that come with their size after packing",
+      [
+        {
+          path: SLS,
+          from: "String(r.rawSize ?? body?.length ?? 0)",
+          to: "String(body?.length ?? 0)",
+        },
+      ],
+      ["Aliyun.SLS.PutLogs in cn-hongkong is not signed as documented: PostBodyUncompressError"],
+    ],
+    [
+      "logs that nobody can unpack",
+      [
+        {
+          path: "src/SLS/PutLogsHttp.ts",
+          from: '                "x-log-compresstype": "lz4",\n',
+          to: "",
+        },
+      ],
+      ["Aliyun.SLS.PutLogs in cn-hongkong is not signed as documented: InvalidBodyRawSize"],
+    ],
+    [
+      "logs without their source",
+      [
+        {
+          path: "src/SLS/logGroup.ts",
+          from: "field(4, source)",
+          to: "field(5, source)",
+        },
+      ],
+      [/Aliyun\.SLS\.PutLogs in cn-hongkong sends the body \d+ bytes /],
+    ],
+    [
+      "a queue of a VPC on the public host",
+      [
+        {
+          path: "src/MNS/SendMessageHttp.ts",
+          from: "            internal,\n",
+          to: "            internal: internal && false,\n",
+        },
+      ],
+      [
+        /Aliyun\.MNS\.SendMessage from a VPC in cn-hongkong sends SendMessage POST \d+\.mns\.cn-hongkong\.aliyuncs\.com\S*, documented as SendMessage POST \d+\.mns\.cn-hongkong-internal\./,
+      ],
+    ],
+    [
+      "a batch that receives one message",
+      [
+        {
+          path: "src/MNS/ReceiveMessageHttp.ts",
+          from: "numOfMessages: batch ? maxMessages : undefined",
+          to: "numOfMessages: batch ? 1 : undefined",
+        },
+      ],
+      [
+        /Aliyun\.MNS\.ReceiveMessage of several from a VPC in cn-hongkong sends .*numOfMessages=1&waitseconds=10, documented as .*numOfMessages=16&/,
+      ],
+    ],
+    [
+      "a project that is made on its own host",
+      [
+        {
+          path: "src/SLS/Project.ts",
+          from: 'c.sls("CreateProject", "POST", "/", z.unknown(), {',
+          to: 'c.sls("CreateProject", "POST", "/", z.unknown(), {\n              project: projectName,',
+        },
+      ],
+      [
+        /Aliyun\.SLS\.Project in cn-hongkong does not send CreateProject POST cn-hongkong\.log\.aliyuncs\.com\//,
+      ],
+    ],
+    [
+      "a secret that is always deleted for good",
+      [
+        {
+          path: "src/KMS/Secret.ts",
+          from: "olds?.forceDeleteWithoutRecovery === true;",
+          to: "olds?.forceDeleteWithoutRecovery !== null;",
+        },
+      ],
+      [
+        /Aliyun\.KMS\.Secret in cn-hongkong sends DeleteSecret .*ForceDeleteWithoutRecovery=true\S*, which is none of its operations/,
+        /Aliyun\.KMS\.Secret in cn-hongkong does not send DeleteSecret .*RecoveryWindowInDays=30/,
+      ],
+    ],
+    [
+      "a project whose logs are always deleted",
+      [
+        {
+          path: "src/SLS/Project.ts",
+          from: "olds?.forceDelete === true",
+          to: "olds !== undefined",
+        },
+      ],
+      [
+        /Aliyun\.SLS\.Project in cn-hongkong sends DeleteProject DELETE \S+\?forceDelete=true, which is none of its operations/,
+      ],
+    ],
+    [
+      "a certificate without its key",
+      [
+        {
+          path: "src/CAS/Certificate.ts",
+          from: "Key: Redacted.value(privateKey)",
+          to: "Key: String(privateKey)",
+        },
+      ],
+      [/Aliyun\.CAS\.Certificate in cn-hongkong does not send UploadUserCertificate /],
+    ],
+    [
+      "a secret under another prefix than the one asked for",
+      [
+        {
+          path: "src/SecretsProvider.ts",
+          from: "secretName.startsWith(prefix) ?",
+          to: "secretName !== prefix ?",
+        },
+      ],
+      [/Aliyun\.Secrets in cn-hongkong sends GetSecretValue .*, which is none of its operations/],
     ],
     [
       "an operation whose name is computed",

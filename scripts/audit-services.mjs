@@ -11,18 +11,25 @@
 //   its options, and with every combination of options that are missing, undefined,
 //   false, true or text. It may only ask for named actions on the one target it is
 //   bound to, and only `true` turns an option on;
+// - all of that is done for a target that only has a name, which allows any region and
+//   account, and for one with its resource name, which allows no other. A secret is also
+//   tried with a key of its own;
 // - every grant in src/ is written out. An action that is not a plain literal, or
 //   a list of grants this audit cannot read, is a problem. So is a grant in the
 //   source that no combination of options asks for, or one that only shows up
-//   when the binding runs.
+//   when the binding runs;
+// - a binding to KMS, Message Service, Log Service or Container Registry asks for the
+//   actions that the requests in scripts/lib/scenarios.mjs need, and for no other.
 //
 // An API that has no resource says so in a comment above its grant:
 // `// audit:service-scoped <why the API has no resource>`.
 //
 // The exports, the registry and the grants come from dist/, so run the build first.
 import { Effect, Layer } from "effect";
-import { evaluateBinding, TARGET } from "./lib/bindings.mjs";
+import { evaluateBinding, PLACE, PROJECT, SECRET_KEY, TARGET } from "./lib/bindings.mjs";
+import { grantedOn, permissionOf, secretKeyPermissionOf } from "./lib/official.mjs";
 import { exportProblem, importBuilt, main, readManifest, readTree } from "./lib/repository.mjs";
+import * as scenarios from "./lib/scenarios.mjs";
 import {
   activeTests,
   bare,
@@ -43,8 +50,27 @@ const ID = /^Aliyun\.(\w+)\.(\w+)$/;
 const ACTION = /^[a-z][a-z0-9-]*:[A-Z][A-Za-z0-9]+$/;
 /** Text that names one or more actions, also with wildcards. */
 const LIKE_ACTION = /^[a-z*][a-z0-9*-]*:[A-Z*?][A-Za-z0-9*?]*$/;
-/** The target itself, or what is in it, in any account and region. */
-const ON_TARGET = new RegExp(`^acs:[a-z]+:[^:]*:[^:]*:(?:[a-z]+/)?${TARGET}(?:/.*)?$`);
+/** The target itself, or what is in it. */
+const ON_TARGET = {
+  oss: new RegExp(`^${TARGET}(?:/.*)?$`),
+  fc: new RegExp(`^functions/${TARGET}$`),
+};
+/**
+ * Whether `resource` is the one target of a binding, in the form RAM checks `actions` on.
+ * Only a target that does not say where it is may be in any region and account.
+ */
+function isOnTarget(resource, actions, { form, onKey }) {
+  const [, service, region, account, name] =
+    /^acs:([a-z]+):([^:]*):([^:]*):(.+)$/.exec(resource) ?? [];
+  const place = form?.placed ? PLACE : { region: "*", account: "*" };
+  if (region !== place.region || account !== place.account) return false;
+  return actions.every((action) => {
+    if (typeof action !== "string" || action.split(":")[0] !== service) return false;
+    const target = onKey.has(action) ? SECRET_KEY : TARGET;
+    const documented = grantedOn(action, { target, project: PROJECT });
+    return documented === undefined ? ON_TARGET[service]?.test(name) : documented === name;
+  });
+}
 const SERVICE_SCOPED = /\/\/ audit:service-scoped \S+/;
 /**
  * The few places that handle actions without granting any: the helper all OSS
@@ -162,11 +188,12 @@ function grantsIn(path, text) {
 }
 
 /** How a binding was called, for a message. @param {import("./lib/bindings.mjs").Case} call */
-const howCalled = ({ options, omitted }) => {
-  if (omitted) return " without options";
-  if (!options) return " with undefined as its options";
+const howCalled = ({ form, options, omitted }) => {
+  const when = form ? ` ${form.when}` : "";
+  if (omitted) return when + " without options";
+  if (!options) return when + " with undefined as its options";
   const set = Object.entries(options).map(([name, value]) => `${name}: ${JSON.stringify(value)}`);
-  return set.length ? ` with ${set.join(" and ")}` : "";
+  return when + (set.length ? ` with ${set.join(" and ")}` : "");
 };
 /** The options that are on. Any other value has to do what leaving the option out does. */
 const enabledIn = (options = {}) =>
@@ -175,32 +202,92 @@ const enabledIn = (options = {}) =>
     .toSorted()
     .join();
 
+/**
+ * What the documented requests of a binding need: `actions` on its target, for the services
+ * that `permissionOf` knows, and `onKey` on the key of a secret that has one of its own.
+ */
+function neededBy(id) {
+  const [, name] = ID.exec(id) ?? [];
+  const service = name?.toLowerCase();
+  const operations = Object.entries(scenarios.CALLS)
+    .filter(([from]) => scenarios.idOf(from) === id)
+    .map(([, { sends }]) => sends.split(" ")[0]);
+  const actions = operations.map((operation) => permissionOf(service, operation));
+  return {
+    actions: name && !actions.includes(undefined) ? new Set(actions) : undefined,
+    onKey: new Set(
+      operations.flatMap((operation) => secretKeyPermissionOf(service, operation) ?? []),
+    ),
+  };
+}
+/** The ways to describe the target of a binding. OSS names have no region or account to give. */
+function formsOf(id) {
+  const { actions, onKey } = neededBy(id);
+  const [action] = actions ?? [];
+  const names = { target: TARGET, project: PROJECT };
+  const path =
+    ID.exec(id)?.[1] === "FC"
+      ? "functions/" + TARGET
+      : // A queue holds its messages, and only they are what RAM checks.
+        action && grantedOn(action, names)?.replace(/\/messages$/, "");
+  const service = action?.split(":")[0] ?? "fc";
+  const arn = `acs:${service}:${PLACE.region}:${PLACE.account}:${path}`;
+  const placed = {
+    when: "for a target with its resource name",
+    fields: { arn, instanceArn: arn, region: PLACE.region },
+    placed: true,
+  };
+  const encrypted = {
+    when: "for a secret with a key of its own",
+    fields: { encryptionKeyId: SECRET_KEY },
+    encrypted: true,
+  };
+  return [
+    ...(path ? [placed] : []),
+    ...(onKey.size
+      ? [
+          encrypted,
+          {
+            when: "for a secret with its resource name and a key of its own",
+            fields: { ...placed.fields, ...encrypted.fields },
+            placed: true,
+            encrypted: true,
+          },
+        ]
+      : []),
+  ];
+}
+
 /** What a binding asked for that it should not have, and what it did not ask for. */
 function evaluationProblems({ id, path }, cases, actions) {
   /** Each problem, and the first call that has it. The simplest calls come first. */
   const found = new Map();
   const scoped = new Set(actions.filter((a) => a.scoped).map((a) => a.action));
-  const asked = new Set();
+  const { actions: needed, onKey } = neededBy(id);
+  /** What it asks for on a target without a key of its own, and on one that has it. */
+  const asked = { plain: new Set(), encrypted: new Set() };
+  /** Calls that have to ask for the same. */
+  const alike = ({ form, options }) => `${form?.when}:${enabledIn(options)}`;
   const expected = new Map(
-    cases.flatMap(({ options, statements }) =>
-      options && Object.values(options).every((value) => value === true)
-        ? [[enabledIn(options), JSON.stringify(statements)]]
+    cases.flatMap((call) =>
+      call.options && Object.values(call.options).every((value) => value === true)
+        ? [[alike(call), JSON.stringify(call.statements)]]
         : [],
     ),
   );
   for (const call of cases) {
-    const { options, statements } = call;
+    const { form, statements } = call;
     const refuse = (problem) => {
       if (!found.has(problem)) found.set(problem, howCalled(call));
     };
-    if (expected.get(enabledIn(options)) !== JSON.stringify(statements))
+    if (expected.get(alike(call)) !== JSON.stringify(statements))
       refuse(`${id} does not treat an option like a missing one when it is not true,`);
     if (!statements.length) refuse(`${id} asks for no permission`);
     for (const statement of statements) {
       const { Effect: effect, Action, Resource, NotAction, NotResource } = statement;
       const names = [Action ?? []].flat();
       for (const action of names) {
-        asked.add(action);
+        asked[form?.encrypted ? "encrypted" : "plain"].add(action);
         if (typeof action !== "string" || !ACTION.test(action))
           refuse(`${id} asks for the action ${JSON.stringify(action)}`);
       }
@@ -210,16 +297,32 @@ function evaluationProblems({ id, path }, cases, actions) {
       const everywhere = names.length > 0 && names.every((action) => scoped.has(action));
       if (!resources.length) refuse(`${id} names no resource`);
       for (const resource of resources)
-        if (!everywhere && !(typeof resource === "string" && ON_TARGET.test(resource)))
+        if (
+          !everywhere &&
+          !(typeof resource === "string" && isOnTarget(resource, names, { form, onKey }))
+        )
           refuse(`${id} asks for ${names} on ${JSON.stringify(resource)}`);
     }
   }
   const problems = [...found].map(([problem, when]) => problem + when);
   const written = new Set(actions.map((a) => a.action));
-  for (const action of asked)
+  const everything = new Set([...asked.plain, ...asked.encrypted]);
+  for (const action of everything)
     if (!written.has(action)) problems.push(`${id} asks for ${action}, which ${path} does not say`);
   for (const action of written)
-    if (!asked.has(action)) problems.push(`${path} grants ${action}, which ${id} never asks for`);
+    if (!everything.has(action))
+      problems.push(`${path} grants ${action}, which ${id} never asks for`);
+  const compare = (some, wanted, when) => {
+    for (const action of some)
+      if (!wanted.has(action))
+        problems.push(`${id} asks for ${action}, which its requests do not need${when}`);
+    for (const action of wanted)
+      if (!some.has(action))
+        problems.push(`${id} does not ask for ${action}, which its requests need${when}`);
+  };
+  if (needed) compare(asked.plain, needed, "");
+  if (needed && onKey.size)
+    compare(asked.encrypted, new Set([...needed, ...onKey]), " for a secret with a key of its own");
   return problems;
 }
 
@@ -370,7 +473,9 @@ export async function collect() {
     };
     for (const [name, id] of Object.entries(ids)) {
       if (module[name].Type || !module[name + "Http"]) continue;
-      evaluated[id] = await evaluateBinding(module[name], module[name + "Http"]).catch(String);
+      evaluated[id] = await evaluateBinding(module[name], module[name + "Http"], formsOf(id)).catch(
+        String,
+      );
     }
   }
   return { files, exports, registered, exported, evaluated };

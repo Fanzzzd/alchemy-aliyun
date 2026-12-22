@@ -3,7 +3,7 @@ import * as Alchemist from "alchemy/Alchemist";
 import type { ProviderServices, StackServices } from "alchemy/Stack";
 import { Effect, Layer, Redacted } from "effect";
 import type { Scope } from "effect/Scope";
-import { vi } from "vitest";
+import { expect, vi } from "vitest";
 import * as Aliyun from "../src/index.ts";
 import type { RamPolicyStatement } from "../src/RAM/index.ts";
 import { mockAlibabaCloud } from "./mockAlibabaCloud.ts";
@@ -16,8 +16,15 @@ export const execute = <A, E>(effect: Effect.Effect<A, E, Alchemist.Services | S
   Effect.runPromise(effect.pipe(Effect.scoped, Effect.provide(Alchemist.layer())));
 
 /** Every binding, as deployed code provides them. */
-const bindings = Layer.mergeAll(Aliyun.OSS.bindings, Aliyun.FC.bindings);
-type Bindings = Layer.Success<typeof bindings>;
+const bindings = Layer.mergeAll(
+  Aliyun.OSS.bindings,
+  Aliyun.FC.bindings,
+  Aliyun.KMS.bindings,
+  Aliyun.MNS.bindings,
+  Aliyun.SLS.bindings,
+  Aliyun.CR.bindings,
+);
+export type Bindings = Layer.Success<typeof bindings>;
 
 function worldOf(cloud: Cloud) {
   const state = Alchemy.inMemoryState();
@@ -28,10 +35,19 @@ function worldOf(cloud: Cloud) {
     );
   const stackOf = <A>(resources: Resources<A>) =>
     Alchemy.Stack("World", { providers: providers(), state }, resources);
-  const apply = async <A>(operation: "deploy" | "destroy", resources: Resources<A>) => {
+  const apply = async <A>(
+    operation: "deploy" | "destroy",
+    resources: Resources<A>,
+    adopt = false,
+  ) => {
     const plan = await execute(
       Effect.gen(function* () {
-        const plan = yield* Alchemist.plan({ stack: stackOf(resources), stage: "test", operation });
+        const plan = yield* Alchemist.plan({
+          stack: stackOf(resources),
+          stage: "test",
+          operation,
+          adopt,
+        });
         const outputs = yield* Alchemist.apply(plan);
         return { outputs: outputs as unknown, summary: plan.summary, resources: plan.resources };
       }),
@@ -52,13 +68,29 @@ function worldOf(cloud: Cloud) {
       vi.unstubAllEnvs();
     }
   };
+  /** The role that a function runs as. */
+  const roleOf = (functionName: string) => {
+    const row = cloud.fc.get("/2023-03-30/functions/" + functionName);
+    return cloud.ram.roles.get(cloud.ram.roleOf(String(row?.role)));
+  };
   return {
     cloud,
     state,
     deploy: <A>(resources: Resources<A>) => apply("deploy", resources),
+    /** Deploy, and take over what is there but not known to the stack. */
+    adopt: <A>(resources: Resources<A>) => apply("deploy", resources, true),
     destroy: <A>(resources: Resources<A>) => apply("destroy", resources),
     drift: <A>(resources: Resources<A>) =>
       execute(Alchemist.Drift.scan({ stack: stackOf(resources), stage: "test" })),
+    /** The logical IDs of what is no longer as it was deployed. */
+    drifted: async <A>(resources: Resources<A>) => {
+      const { resources: rows } = await execute(
+        Alchemist.Drift.scan({ stack: stackOf(resources), stage: "test" }),
+      );
+      return rows.filter((row) => row.status !== "in-sync").map((row) => row.logicalId);
+    },
+    /** How often an operation was asked for. */
+    count: (action: string) => cloud.actions.filter((a) => a === action).length,
     runWith,
     /** What a script outside the cloud runs with: the account's own key. */
     accountEnvironment: {
@@ -70,11 +102,41 @@ function worldOf(cloud: Cloud) {
     /** Run code as a deployed function does: with the STS credentials of the function's role. */
     runIn: <A, E>(functionName: string, program: Effect.Effect<A, E, Bindings>) =>
       runWith(cloud.functionEnvironment(functionName), program),
+    /** The names of the requests a function's role allows. RAM has to be what refuses the others. */
+    permittedIn: async (
+      functionName: string,
+      requests: Record<string, Effect.Effect<unknown, unknown, Bindings>>,
+    ) => {
+      const names: string[] = [];
+      for (const [name, request] of Object.entries(requests)) {
+        const before = cloud.decisions.length;
+        const status = await runWith(
+          cloud.functionEnvironment(functionName),
+          Effect.match(request, {
+            onSuccess: () => 200,
+            onFailure: (e) => (e as { status?: number }).status ?? e,
+          }),
+        );
+        const refused = cloud.decisions.slice(before).filter((d) => !d.allowed);
+        if (status === 200) names.push(name);
+        else expect([name, status, refused.length]).toEqual([name, 403, 1]);
+      }
+      return names;
+    },
+    /** Refuse an action to the role of a function, whatever else allows it. */
+    refuseTo: (functionName: string, Action: string) => {
+      const Statement = [{ Effect: "Deny", Action, Resource: "*" }];
+      const PolicyDocument = JSON.stringify({ Version: "1", Statement });
+      cloud.ram.policies.set("refusal", {
+        Description: "",
+        versions: [{ VersionId: "v1", IsDefaultVersion: true, PolicyDocument }],
+        published: 1,
+      });
+      roleOf(functionName)?.attached.add("Custom:refusal");
+    },
     /** The statements of every policy on the role a function runs as. */
     grantsOf: (functionName: string): RamPolicyStatement[] => {
-      const row = cloud.fc.get("/2023-03-30/functions/" + functionName);
-      const role = cloud.ram.roles.get(cloud.ram.roleOf(String(row?.role)));
-      return [...(role?.attached ?? [])].flatMap((key) => {
+      return [...(roleOf(functionName)?.attached ?? [])].flatMap((key) => {
         const policy = cloud.ram.policies.get(key.replace("Custom:", ""));
         const current = policy?.versions.find((v) => v.IsDefaultVersion);
         return current ? JSON.parse(current.PolicyDocument).Statement : [];
@@ -92,6 +154,16 @@ export const inCloud = (body: (world: World) => Promise<void>) => async () => {
     cloud.close();
   }
 };
+/** An answer that says no, although the request took effect. */
+export const lost = { status: 500, code: "InternalError", applied: true } as const;
+/** Let the look before a create through, and stop at the one behind it. */
+export const halfway = () => [undefined, { status: 403, code: "AccessDenied" }];
+/** The error a deployment ends with. */
+export const failure = (w: World, stack: Parameters<World["deploy"]>[0]) =>
+  w.deploy(stack).then(
+    () => "deployed",
+    (e: unknown) => String(e),
+  );
 export const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 /** The least a function needs to deploy. */
 export const nodeFunction = {

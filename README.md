@@ -2,7 +2,7 @@
 
 Alibaba Cloud (Aliyun) provider for [Alchemy v2](https://github.com/alchemy-run/alchemy) and [Effect v4](https://effect.website).
 
-Zero Alibaba Cloud SDK dependencies. Native `ACS3-HMAC-SHA256` and `OSS4-HMAC-SHA256` request signing built on Node `crypto`, Effect `HttpClient`, and Zod response decoding.
+Zero Alibaba Cloud SDK dependencies. Native request signing for the OpenAPI (`ACS3-HMAC-SHA256`), OSS (`OSS4-HMAC-SHA256`), Message Service and Log Service, built on Node `crypto`, Effect `HttpClient`, and Zod response decoding.
 
 > **Status:** Targets `alchemy@2.0.0-beta.88` and `effect@~4.2.0` on Node.js `>= 22.13.0`. Protocol contracts are validated against Alibaba Cloud OpenAPI specifications, official SDK wire models, and a strict local mock Alibaba Cloud server running Alchemy's real planner, reconciler, drift scanner, and state codec. Live Alibaba Cloud account deployment has not been run in CI.
 
@@ -57,6 +57,11 @@ import * as VPC from "alchemy-aliyun/VPC";
 import * as RDS from "alchemy-aliyun/RDS";
 import * as FC from "alchemy-aliyun/FC";
 import * as DNS from "alchemy-aliyun/DNS";
+import * as KMS from "alchemy-aliyun/KMS";
+import * as MNS from "alchemy-aliyun/MNS";
+import * as SLS from "alchemy-aliyun/SLS";
+import * as CAS from "alchemy-aliyun/CAS";
+import * as CR from "alchemy-aliyun/CR";
 import * as Arn from "alchemy-aliyun/Arn";
 import * as AliyunBindings from "alchemy-aliyun/Bindings";
 import * as Alchemist from "alchemy-aliyun/Alchemist";
@@ -94,6 +99,47 @@ For programmatic credentials, pass `Aliyun.providers(credentials)` or provide `A
 | `FC.Alias`, `FC.AsyncInvokeConfig`, `FC.ConcurrencyConfig` | Aliases with weighted traffic, event age, retries and destinations of asynchronous invocations, reserved concurrency |
 | `FC.Trigger`, `FC.CustomDomain` | HTTP and timer triggers, custom domain routes, HTTPS certificates, TLS minimum version, and WAF configuration |
 | `DNS.Record`, `DNS.RecordSet`, `DNS.Adapter` | Global AliDNS (`alidns.aliyuncs.com`) record management, Alchemy `DNS.Adapter({ zone })` for aliases, alias sets, and DNS-01 TXT records, longest-suffix zone inference, and case/trailing-dot normalization |
+| `KMS.Key`, `KMS.Alias` | Keys in the default store or a KMS instance (`dkmsInstanceId`), `enabled`, and aliases that move to another key in place. Deleting a key schedules its deletion after `pendingWindowInDays` (30) |
+| `KMS.Secret` | Secrets of Secrets Manager, whose value becomes a new version when it changes. A deleted secret can be restored for `recoveryWindowInDays` (30), unless `forceDeleteWithoutRecovery` is `true` |
+| `MNS.Queue`, `MNS.Topic`, `MNS.Subscription` | Message Service queues and topics, and subscriptions that deliver to HTTP endpoints or queues, with a filter tag |
+| `SLS.Project`, `SLS.Logstore`, `SLS.Index` | Log Service projects, logstores with their retention and storage tiers, and the index of a logstore |
+| `CAS.Certificate` | Your own certificates in Certificate Management Service. A new certificate or key replaces the old one |
+| `CR.Namespace`, `CR.Repository` | Namespaces and repositories of a Container Registry Enterprise Edition instance, private unless you say otherwise, with immutable tags |
+
+A `CAS.Certificate` fits `FC.CustomDomain` as it is, and a function writes its logs to a logstore:
+
+```ts
+import * as Aliyun from "alchemy-aliyun";
+import { Config, Effect } from "effect";
+
+const resources = Effect.gen(function* () {
+  const project = yield* Aliyun.SLS.Project("Logs", {});
+  const store = yield* Aliyun.SLS.Logstore("AppLogs", { projectName: project.projectName, ttl: 90 });
+  yield* Aliyun.SLS.Index("AppIndex", {
+    projectName: store.projectName,
+    logstoreName: store.logstoreName,
+    line: {},
+  });
+  const app = yield* Aliyun.FC.Function("App", {
+    runtime: "nodejs22",
+    handler: "index.handler",
+    code: { ossBucketName: "my-code", ossObjectName: "app.zip" },
+    logConfig: { project: store.projectName, logstore: store.logstoreName },
+  });
+  const certificate = yield* Aliyun.CAS.Certificate("Certificate", {
+    certificate: yield* Config.String("TLS_CERTIFICATE"),
+    privateKey: yield* Config.Redacted("TLS_PRIVATE_KEY"),
+  });
+  yield* Aliyun.FC.CustomDomain("Domain", {
+    domainName: "app.example.com",
+    protocol: "HTTP,HTTPS",
+    certConfig: certificate,
+    routeConfig: { routes: [{ path: "/*", functionName: app.functionName, qualifier: "LATEST" }] },
+  });
+});
+```
+
+Function Compute writes logs as the role of the function. A role that Alchemy creates for the function, or one that takes the permissions of its bindings, also gets `log:PostLogStoreLogs` on that logstore. A `role` or `ramRole` on a function without bindings stays as it is and has to allow this itself.
 
 ## Runtime bindings
 
@@ -152,6 +198,13 @@ export const handler = (event: Buffer, context: AliyunBindings.FcInvocationConte
 | `OSS.PresignGetObject` | `oss:GetObject` on the bucket's objects | `oss:GetObjectVersion` |
 | `OSS.PresignPutObject` | `oss:PutObject` on the bucket's objects | |
 | `FC.InvokeFunction` | `fc:InvokeFunction` on that function | |
+| `KMS.Encrypt`, `KMS.Decrypt`, `KMS.GenerateDataKey` | `kms:Encrypt`, `kms:Decrypt`, `kms:GenerateDataKey` on that key | |
+| `KMS.GetSecretValue`, `KMS.PutSecretValue` | `kms:GetSecretValue`, `kms:PutSecretValue` on that secret. For a secret with an `encryptionKeyId`, also `kms:Decrypt` or `kms:GenerateDataKey` on that key | |
+| `MNS.SendMessage`, `MNS.BatchSendMessage` | `mns:SendMessage` on the messages of that queue | |
+| `MNS.ReceiveMessage`, `MNS.DeleteMessage` | `mns:ReceiveMessage`, `mns:DeleteMessage` on the messages of that queue | |
+| `MNS.PublishMessage` | `mns:PublishMessage` on the messages of that topic | |
+| `SLS.PutLogs`, `SLS.GetLogs` | `log:PostLogStoreLogs`, `log:GetLogStoreLogs` on that logstore | |
+| `CR.GetAuthorizationToken` | `cr:GetAuthorizationToken` on that instance | |
 
 Two options widen a grant, and both are off unless you set them where you bind:
 
@@ -165,9 +218,21 @@ export const readAnyVersion = (uploads: OSS.Bucket) =>
   OSS.GetObject(uploads, { versioned: true, includeListObjects: true });
 ```
 
+`KMS.Decrypt` compares the key in the answer of KMS with its own, and fails for the data of another key. RAM cannot do that for a role that may use both keys.
+
 No binding grants a permission on object tags. A `CopyObject` from an object that has tags may need `oss:GetObjectTagging` and `oss:PutObjectTagging` on the role as well.
 
-`Aliyun.OSS.bindings` and `Aliyun.FC.bindings` provide every binding of a service at once.
+Some bindings need more than their own grant:
+
+- A secret that a key of yours encrypts needs a permission on that key too. A binding asks for it if the `KMS.Secret` has its `encryptionKeyId` in its props, or if you give it with the name of the secret, `{ secretName, arn, encryptionKeyId }`.
+- A key named by its alias needs its `arn` as well, `{ keyId: "alias/app", arn }`, because RAM checks the key. `KMS.Decrypt` fails without it, and also if `arn` is not `acs:kms:<region>:<account>:key/<id>` or names another key than `keyId`.
+- `CR.GetAuthorizationToken` returns a login with the registry permissions of its caller. Without `cr:PullRepository` or `cr:PushRepository` on the role, the login can do nothing. No binding grants them.
+
+The MNS bindings take `{ internal: true }` to use the endpoint inside a VPC. It is off by default and does not change the grant.
+
+`MNS.ReceiveMessage` hides what it receives, so a request without a clear answer is not repeated, and a 503 of a busy server is none. It fails with `uncertain: true`, and messages it may have taken come back after the `visibilityTimeout` of the queue.
+
+`Aliyun.OSS.bindings` and `Aliyun.FC.bindings` provide every binding of a service at once, and so do those of `KMS`, `MNS`, `SLS` and `CR`.
 
 What a binding does depends on its host:
 
@@ -196,6 +261,45 @@ Use `AliyunBindings.withClient()` for an API without a binding, and `RAM.evaluat
 - `RDS.ServerlessPostgres` rejects storage shrinking and refuses replacement or deletion while `deletionProtection` is enabled; apply `deletionProtection: false` in a separate deployment first.
 - Omitting `ssl` on `RDS.ServerlessPostgres` disables TLS (`sslEnabled: false`), including on adoption. Keep `ssl: { enabled: true }` in the declaration to retain TLS.
 - `RDS.ServerlessPostgres` creates missing accounts and databases and calls `rds:GrantAccountPrivilege` (`DBOwner`) when an account is recreated or reported without ownership on the target database.
+
+- Some changes to a `KMS.Secret`, `SLS.Project`, `CAS.Certificate` or `MNS.Subscription` replace it. With a name of your own, the old one is deleted first, because the name can exist only once. `SLS.Project` then loses its logs. A `KMS.Secret` keeps its name through its recovery window, so such a replacement fails until `forceDeleteWithoutRecovery: true` is deployed. Generated names avoid all of this.
+- A `CAS.Certificate` with other contents under the same name is refused, also when it shows up during the deployment. `--adopt` deletes it and uploads yours.
+- Elsewhere `--adopt` refuses what cannot be changed to match: an `MNS.Subscription` with another `endpoint`, `filterTag` or `notifyContentFormat`, an `SLS.Project` with another `dataRedundancyType`, and a `KMS.Secret` with another key or instance.
+- Removing the `encryptionKeyId` of a `KMS.Secret` or the `filterTag` of an `MNS.Subscription` replaces it, like changing it.
+- Deploying a `KMS.Secret` whose name is still in its recovery window needs `--adopt`. It restores the secret and adds the new value as a version.
+- Only the value `true` turns on `forceDeleteWithoutRecovery` and `forceDelete`, not text such as `"true"`.
+
+## Secrets from KMS Secrets Manager
+
+`Aliyun.Secrets` loads the secrets under a prefix into the config of a stack. `my-app/prod/API_KEY` becomes `API_KEY`:
+
+```ts
+import * as Alchemy from "alchemy";
+import * as Aliyun from "alchemy-aliyun";
+import { Config, Effect } from "effect";
+
+export default Alchemy.Stack(
+  "my-app",
+  {
+    providers: Aliyun.providers(),
+    state: Aliyun.state(),
+    secrets: [Aliyun.Secrets(({ stage }) => ({ prefix: `my-app/${stage}/` }))],
+  },
+  Effect.gen(function* () {
+    const apiKey = yield* Config.Redacted("API_KEY");
+    yield* Aliyun.FC.Function("App", {
+      runtime: "nodejs22",
+      handler: "index.handler",
+      code: { ossBucketName: "my-code", ossObjectName: "app.zip" },
+      environmentVariables: { API_KEY: apiKey },
+    });
+  }),
+);
+```
+
+- It uses the login of the stack's resources and never writes to `process.env`. A variable of your shell wins over a secret of the same name.
+- It skips names with another `/` after the prefix, binary secrets, and secrets that wait for their deletion. A secret it cannot read fails the deployment.
+- It only reads. Create the secrets with `KMS.Secret` in another stack, or by hand.
 
 ## Encrypted OSS state
 
@@ -236,6 +340,11 @@ Grant the deployer RAM user only the services your stack uses:
 - **VPC / ECS:** `vpc:CreateVpc`, `vpc:DescribeVpcs`, `vpc:ModifyVpcAttribute`, `vpc:DeleteVpc`, `vpc:CreateVSwitch`, `vpc:DescribeVSwitches`, `vpc:ModifyVSwitchAttribute`, `vpc:DeleteVSwitch`, `ecs:CreateSecurityGroup`, `ecs:DescribeSecurityGroups`, `ecs:DescribeSecurityGroupAttribute`, `ecs:ModifySecurityGroupAttribute`, `ecs:AuthorizeSecurityGroup`, `ecs:RevokeSecurityGroup`, `ecs:DeleteSecurityGroup`
 - **RDS:** `rds:CreateDBInstance`, `rds:DescribeDBInstanceAttribute`, `rds:ModifyDBInstanceSpec`, `rds:ModifyDBInstanceSSL`, `rds:DescribeDBInstanceSSL`, `rds:ModifyDBInstanceDeletionProtection`, `rds:ModifySecurityIps`, `rds:DescribeAccounts`, `rds:CreateAccount`, `rds:ResetAccountPassword`, `rds:GrantAccountPrivilege`, `rds:DescribeDatabases`, `rds:CreateDatabase`, `rds:DeleteDBInstance`
 - **FC 3.0:** `fc:CreateFunction`, `fc:GetFunction`, `fc:UpdateFunction`, `fc:DeleteFunction`, `fc:TagResources`, `fc:UntagResources`, `fc:CreateTrigger`, `fc:GetTrigger`, `fc:UpdateTrigger`, `fc:DeleteTrigger`, `fc:CreateCustomDomain`, `fc:GetCustomDomain`, `fc:UpdateCustomDomain`, `fc:DeleteCustomDomain`, `fc:CreateAlias`, `fc:GetAlias`, `fc:UpdateAlias`, `fc:DeleteAlias`, `fc:PutAsyncInvokeConfig`, `fc:GetAsyncInvokeConfig`, `fc:DeleteAsyncInvokeConfig`, `fc:PutConcurrencyConfig`, `fc:GetConcurrencyConfig`, `fc:DeleteConcurrencyConfig`, plus `ram:PassRole` for the function execution role
+- **KMS:** `kms:CreateKey`, `kms:ListKeys`, `kms:DescribeKey`, `kms:UpdateKeyDescription`, `kms:EnableKey`, `kms:DisableKey`, `kms:ScheduleKeyDeletion`, `kms:CancelKeyDeletion`, `kms:CreateAlias`, `kms:ListAliases`, `kms:UpdateAlias`, `kms:DeleteAlias`, `kms:CreateSecret`, `kms:DescribeSecret`, `kms:GetSecretValue`, `kms:PutSecretValue`, `kms:UpdateSecret`, `kms:RestoreSecret`, `kms:DeleteSecret`, for secrets with a key of yours `kms:Decrypt` and `kms:GenerateDataKey` on it, and for `Aliyun.Secrets` `kms:ListSecrets` and `kms:GetSecretValue`
+- **Message Service:** `mns:CreateQueue`, `mns:GetQueueAttributes`, `mns:SetQueueAttributes`, `mns:DeleteQueue`, `mns:CreateTopic`, `mns:GetTopicAttributes`, `mns:SetTopicAttributes`, `mns:DeleteTopic`, `mns:Subscribe`, `mns:GetSubscriptionAttributes`, `mns:SetSubscriptionAttributes`, `mns:Unsubscribe`
+- **Log Service:** `log:CreateProject`, `log:GetProject`, `log:UpdateProject`, `log:DeleteProject`, `log:CreateLogStore`, `log:GetLogStore`, `log:UpdateLogStore`, `log:DeleteLogStore`, `log:CreateIndex`, `log:GetIndex`, `log:UpdateIndex`, `log:DeleteIndex`
+- **Certificates:** `yundun-cert:UploadUserCertificate`, `yundun-cert:GetUserCertificateDetail`, `yundun-cert:ListUserCertificateOrder`, `yundun-cert:DeleteUserCertificate`, which RAM checks on `*` only
+- **Container Registry:** `cr:CreateNamespace`, `cr:GetNamespace`, `cr:UpdateNamespace`, `cr:DeleteNamespace`, `cr:CreateRepository`, `cr:GetRepository`, `cr:UpdateRepository`, `cr:DeleteRepository`
 - **AliDNS:** `alidns:DescribeDomains`, `alidns:DescribeDomainRecords`, `alidns:DescribeDomainRecordInfo`, `alidns:AddDomainRecord`, `alidns:UpdateDomainRecord`, `alidns:DeleteDomainRecord`
 
 A deployer that may write RAM policies and attach them can give itself any permission. Limit the RAM statements to names with your stack's prefix, for example `acs:ram:*:<account>:role/<stack>-*`.
