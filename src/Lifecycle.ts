@@ -1,8 +1,8 @@
 import { Effect, Option } from "effect";
 import * as Provider from "alchemy/Provider";
-import type { ResourceClass, ResourceLike } from "alchemy/Resource";
+import type { ResourceBinding, ResourceClass, ResourceLike } from "alchemy/Resource";
 import { createPhysicalName } from "alchemy/PhysicalName";
-import { isResolved, deepEqual, type Diff } from "alchemy/Diff";
+import { deepEqual, diffBindings, isResolved, type Diff } from "alchemy/Diff";
 import { isPropExpr, isResourceExpr } from "alchemy/Output";
 import type { Input } from "alchemy/Input";
 import type { Stack } from "alchemy/Stack";
@@ -33,18 +33,23 @@ export const optional = <A, E, R>(e: Effect.Effect<A, E | AliyunNotFoundError, R
 // Alchemy exposes these identifiers through every in-place update. A direct
 // reference without an exposed value means the upstream resource is being
 // created or replaced. Computed outputs carry no such guarantee.
+const parents: Record<string, readonly [type: string, attribute: string]> = {
+  vpcId: ["Aliyun.VPC.Vpc", "vpcId"],
+  vSwitchId: ["Aliyun.VPC.VSwitch", "vSwitchId"],
+  functionName: ["Aliyun.FC.Function", "functionName"],
+  domainName: ["Aliyun.DNS.Record", "name"],
+  bucket: ["Aliyun.OSS.Bucket", "bucketName"],
+  roleName: ["Aliyun.RAM.Role", "roleName"],
+  userName: ["Aliyun.RAM.User", "userName"],
+  groupName: ["Aliyun.RAM.Group", "groupName"],
+  policyName: ["Aliyun.RAM.Policy", "policyName"],
+};
 function newParent(key: PropertyKey, value: unknown) {
   if (!isPropExpr(value) || !isResourceExpr(value.expr) || value.expr.stables !== undefined)
     return false;
-  const source = value.expr.src.Type;
-  return (
-    (key === "vpcId" && source === "Aliyun.VPC.Vpc" && value.identifier === "vpcId") ||
-    (key === "vSwitchId" && source === "Aliyun.VPC.VSwitch" && value.identifier === "vSwitchId") ||
-    (key === "functionName" &&
-      source === "Aliyun.FC.Function" &&
-      value.identifier === "functionName") ||
-    (key === "domainName" && source === "Aliyun.DNS.Record" && value.identifier === "name")
-  );
+  if (typeof key !== "string" || !Object.hasOwn(parents, key)) return false;
+  const [type, attribute] = parents[key];
+  return value.expr.src.Type === type && value.identifier === attribute;
 }
 const absent = (value: unknown) =>
   value === undefined || (typeof value === "string" && !value.trim());
@@ -58,7 +63,27 @@ const ambientRegion = (client: typeof AliyunEnvironment.Service) =>
     ),
   );
 
-export function replacement<P extends { region?: string }>(
+/** The region a value declares. RAM is global, so its resources declare none. */
+const regionOf = (value: unknown): unknown =>
+  typeof value === "object" && value !== null ? Reflect.get(value, "region") : undefined;
+const named = (value: unknown) =>
+  typeof value === "string" ? value.trim() || undefined : undefined;
+
+/**
+ * Bindings are not part of the props a provider compares, so a "noop" has to be
+ * reconsidered when what is bound to the resource changed.
+ */
+export function withBindings(
+  diff: Diff | void,
+  { oldBindings, newBindings }: { oldBindings: unknown; newBindings: unknown },
+): Diff | void {
+  const rows = (value: unknown): ResourceBinding[] => (Array.isArray(value) ? value : []);
+  return diff?.action === "noop" &&
+    diffBindings(rows(oldBindings), rows(newBindings)).some((b) => b.action !== "noop")
+    ? { action: "update" }
+    : diff;
+}
+export function replacement<P extends object>(
   {
     client,
     output,
@@ -70,7 +95,7 @@ export function replacement<P extends { region?: string }>(
     identityDefaults?: Partial<P>;
     normalizeIdentity?: (value: string) => string;
     client: typeof AliyunEnvironment.Service;
-    output?: { region: string };
+    output?: object;
     olds: P;
     news: Input<P>;
   },
@@ -79,10 +104,10 @@ export function replacement<P extends { region?: string }>(
   return Effect.gen(function* () {
     // State records the region used at creation. The active profile can change
     // without any change to props, even when both region fields are omitted.
-    const oldRegion = output?.region?.trim() || olds.region?.trim() || undefined;
-    const raw: unknown = Reflect.get(news, "region");
-    const nextRegion = typeof raw === "string" ? raw.trim() || undefined : raw;
-    if (isResolved(nextRegion)) {
+    const oldRegion = named(regionOf(output)) ?? named(regionOf(olds));
+    const raw = regionOf(news);
+    const nextRegion = typeof raw === "string" ? named(raw) : raw;
+    if (isResolved(nextRegion) && (output === undefined || "region" in output)) {
       const ambient =
         oldRegion === undefined || nextRegion === undefined
           ? yield* ambientRegion(client)

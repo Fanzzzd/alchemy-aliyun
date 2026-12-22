@@ -3,7 +3,7 @@ import { Unowned } from "alchemy/AdoptPolicy";
 import * as DNS from "alchemy/DNS/Adapter";
 import { deepEqual, isResolved, type Diff } from "alchemy/Diff";
 import { retain } from "alchemy/RemovalPolicy";
-import { Effect } from "effect";
+import { Effect, type Layer } from "effect";
 import { z } from "zod";
 import { provider, optional, replacement } from "../Lifecycle.js";
 import type { Client } from "../Protocol/client.js";
@@ -175,17 +175,21 @@ export const recordProvider = provider(Record, (client) => ({
   delete: ({ output }) => client(output.region).pipe(Effect.flatMap((c) => remove(c, output))),
 }));
 
-type SetProps =
+export type RecordSetProps =
   | { zone?: string; records: DNS.DnsRecord[] }
   | { zone?: string; names: string[]; target: string };
-type RecordSet = Resource<
+/**
+ * Several records that change together. The DNS adapter declares it for a
+ * resource with a custom domain.
+ */
+export type RecordSet = Resource<
   "Aliyun.DNS.RecordSet",
-  SetProps,
+  RecordSetProps,
   { records: Attributes[] },
   DNS.DnsAliasSetBinding
 >;
-const RecordSet = Resource<RecordSet>("Aliyun.DNS.RecordSet");
-function desiredRecords(props: SetProps, names: string[] = []): RecordProps[] {
+export const RecordSet = Resource<RecordSet>("Aliyun.DNS.RecordSet");
+function desiredRecords(props: RecordSetProps, names: string[] = []): RecordProps[] {
   if ("records" in props) return props.records.map((r) => ({ ...r, zone: props.zone }));
   return [...new Set([...props.names, ...names])].map((name) => ({
     zone: props.zone,
@@ -249,7 +253,7 @@ export const Adapter = (options: Pick<DNS.DnsConfig, "zone"> = {}): DNS.DnsConfi
   type,
   ...options,
 });
-export const adapterLayer = DNS.adapterLayer(type, {
+export const adapterLayer: Layer.Layer<DNS.DnsAdapter<unknown>> = DNS.adapterLayer(type, {
   alias: (id, { name, target, zone }) =>
     RecordSet(id, { zone, records: DNS.aliasRecords(name, target) }),
   aliasSet: (id, { names = [], target, zone }) =>

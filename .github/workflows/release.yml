@@ -39,7 +39,12 @@ jobs:
 
       - run: pnpm check-types
 
-      - run: pnpm test
+      - run: pnpm audit:services
+
+      - run: pnpm audit:protocol
+
+      # The whole suite in UTC and in Asia/Shanghai.
+      - run: pnpm test:timezones
 
       - run: pnpm lint:package
 

@@ -3,8 +3,9 @@ import * as Alchemy from "alchemy";
 import * as Alchemist from "alchemy/Alchemist";
 import * as Output from "alchemy/Output";
 import * as DNS from "alchemy/DNS/Adapter";
-import { Effect, Layer, Redacted } from "effect";
-import { FetchHttpClient } from "effect/http";
+import { Effect, Fiber, Layer, Redacted } from "effect";
+import { FetchHttpClient, HttpClient } from "effect/http";
+import { TestClock } from "effect/testing";
 import { z } from "zod";
 import * as Aliyun from "../src/index.ts";
 import { replacement } from "../src/Lifecycle.ts";
@@ -522,12 +523,67 @@ it("retries 400 throttling and transport failures only for safe operations", () 
         ).toBeInstanceOf(Aliyun.AliyunNotFoundError);
         expect(
           yield* Effect.flip(c.rpc("vpc", "DescribeSecurityGroups", {}, z.unknown())),
-        ).toMatchObject({ code: "InvalidVersion" });
+        ).toMatchObject({ code: "InvalidProtocol" });
       }).pipe(
         Effect.provide(Aliyun.AliyunEnvironment.layer(cloud.credentials)),
         Effect.provide(FetchHttpClient.layer),
       ),
     );
+  }));
+it("says when nobody knows whether a request took effect", () =>
+  withCloud(async (cloud) => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const c = yield* (yield* Aliyun.AliyunEnvironment)();
+        type Fault = NonNullable<ReturnType<typeof cloud.faults.get>>[number];
+        const failWith = (fault: Fault, schema: z.ZodType = z.unknown()) => {
+          cloud.faults.set("AddDomainRecord", [fault]);
+          const record = { DomainName: "example.app", RR: "www", Type: "A", Value: "192.0.2.1" };
+          return Effect.flip(c.rpc("alidns", "AddDomainRecord", record, schema));
+        };
+        for (const [fault, code] of [
+          ["garbled", "MalformedResponse"],
+          ["disconnect", "TransportError"],
+          [500, "ServiceUnavailable"],
+          [{ status: 408, code: "RequestTimeout" }, "RequestTimeout"],
+        ] as const)
+          expect(yield* failWith(fault)).toMatchObject({ code, uncertain: true });
+        // The answer is JSON and lacks what it should have.
+        cloud.dns.clear();
+        expect(yield* failWith(undefined, z.object({ Other: z.string() }))).toMatchObject({
+          code: "MalformedResponse",
+          status: 200,
+          uncertain: true,
+        });
+        for (const status of [400, 403, 404, 409, 412])
+          expect(yield* failWith({ status, code: "Refused" })).not.toHaveProperty("uncertain");
+      }).pipe(
+        Effect.provide(Aliyun.AliyunEnvironment.layer(cloud.credentials)),
+        Effect.provide(FetchHttpClient.layer),
+      ),
+    );
+  }));
+it("says the same of a request that it stopped waiting for", () =>
+  withCloud(async (cloud) => {
+    const silent = HttpClient.make(() => Effect.never);
+    const error = await Effect.runPromise(
+      Effect.gen(function* () {
+        const c = yield* (yield* Aliyun.AliyunEnvironment)();
+        const update = c.fc("UpdateFunction", "PUT", "/functions/app", {}, z.unknown());
+        const fiber = yield* Effect.forkChild(Effect.flip(update));
+        yield* TestClock.adjust("61 seconds");
+        return yield* Fiber.join(fiber);
+      }).pipe(
+        Effect.provide(
+          Aliyun.AliyunEnvironment.layer({ ...cloud.credentials, accountId: "123456" }),
+        ),
+        Effect.provide(Layer.succeed(HttpClient.HttpClient, silent)),
+        Effect.provide(TestClock.layer()),
+      ),
+    );
+    expect(error).toBeInstanceOf(Aliyun.AliyunTimeoutError);
+    expect(error).toMatchObject({ message: "UpdateFunction timed out", uncertain: true });
+    expect(new Aliyun.AliyunTimeoutError({ message: "late" }).uncertain).toBe(true);
   }));
 it("rejects misrouted requests, incorrect FC formats and missing DNS prerequisites", () =>
   withCloud(async (cloud) => {

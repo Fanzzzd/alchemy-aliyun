@@ -91,27 +91,27 @@ if (unresolved.length > 0) {
   process.exit(1);
 }
 
-const root = await import(pathToFileURL(resolve(distDir, "index.js")).href);
-const subpaths = {
-  FC: await import(pathToFileURL(resolve(distDir, "FC/index.js")).href),
-  DNS: await import(pathToFileURL(resolve(distDir, "DNS/index.js")).href),
-  VPC: await import(pathToFileURL(resolve(distDir, "VPC/index.js")).href),
-  OSS: await import(pathToFileURL(resolve(distDir, "OSS/Bucket.js")).href),
-  RDS: await import(pathToFileURL(resolve(distDir, "RDS/ServerlessPostgres.js")).href),
-  StateStore: await import(pathToFileURL(resolve(distDir, "StateStore/index.js")).href),
-  Protocol: await import(pathToFileURL(resolve(distDir, "Protocol/index.js")).href),
-};
-
-const checks = [
-  ["FC.Function", subpaths.FC.Function === root.FC.Function],
-  ["DNS.Record", subpaths.DNS.Record === root.DNS.Record],
-  ["VPC.Vpc", subpaths.VPC.Vpc === root.VPC.Vpc],
-  ["OSS.Bucket", subpaths.OSS.Bucket === root.OSS.Bucket],
-  ["RDS.ServerlessPostgres", subpaths.RDS.ServerlessPostgres === root.RDS.ServerlessPostgres],
-  ["StateStore.state", subpaths.StateStore.state === root.state],
-  ["Protocol.signAcs3Request", subpaths.Protocol.signAcs3Request === root.signAcs3Request],
-  ["Protocol.signOss4Request", subpaths.Protocol.signOss4Request === root.signOss4Request],
-];
+// Every subpath must hand out the same objects as the root. A second copy of a
+// resource or context tag would not match the providers of the first.
+const load = (target) => import(pathToFileURL(resolve(packageDir, target)).href);
+const root = await load(manifest.exports["."].import);
+/** Subpaths whose exports the root offers under another name, or directly. */
+const counterparts = { Bindings: root.AliyunBindings, StateStore: root, Protocol: root };
+const checks = [];
+let entryPoints = 0;
+for (const [subpath, target] of Object.entries(manifest.exports)) {
+  if (typeof target !== "object") continue;
+  entryPoints++;
+  if (subpath === ".") continue;
+  const name = subpath.slice(2);
+  const module = await load(target.import);
+  const counterpart = counterparts[name] ?? root[name];
+  const shared = Object.keys(module).filter((key) => counterpart && key in counterpart);
+  checks.push([`${name} (nothing in common with the root)`, shared.length > 0]);
+  // The root offers a namespace whole, and only some of StateStore and Protocol.
+  const expected = counterpart === root ? shared : Object.keys(module);
+  for (const key of expected) checks.push([`${name}.${key}`, module[key] === counterpart?.[key]]);
+}
 
 const mismatched = checks.filter(([, ok]) => !ok).map(([name]) => name);
 if (mismatched.length > 0) {
@@ -120,5 +120,5 @@ if (mismatched.length > 0) {
 }
 
 console.log(
-  `verify-build-artifacts: verified ${modules.length} built module(s) and ${Object.keys(subpaths).length + 1} package entry points.`,
+  `verify-build-artifacts: verified ${modules.length} built module(s) and ${entryPoints} package entry points.`,
 );

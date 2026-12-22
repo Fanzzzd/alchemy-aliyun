@@ -7,6 +7,10 @@ import * as OSS from "alchemy-aliyun/OSS";
 import * as RDS from "alchemy-aliyun/RDS";
 import * as StateStore from "alchemy-aliyun/StateStore";
 import * as Protocol from "alchemy-aliyun/Protocol";
+import * as Alchemist from "alchemy-aliyun/Alchemist";
+import * as Arn from "alchemy-aliyun/Arn";
+import * as Bindings from "alchemy-aliyun/Bindings";
+import * as RAM from "alchemy-aliyun/RAM";
 import manifest from "alchemy-aliyun/package.json" with { type: "json" };
 
 it("exposes the same providers and signers through Node package subpaths", () => {
@@ -15,8 +19,20 @@ it("exposes the same providers and signers through Node package subpaths", () =>
   expect(DNS.Record).toBe(Aliyun.DNS.Record);
   expect(VPC.Vpc).toBe(Aliyun.VPC.Vpc);
   expect(OSS.Bucket).toBe(Aliyun.OSS.Bucket);
+  expect(OSS.BucketObject).toBe(Aliyun.OSS.BucketObject);
+  expect(OSS.BucketPolicy).toBe(Aliyun.OSS.BucketPolicy);
+  expect(OSS.GetObject).toBe(Aliyun.OSS.GetObject);
+  expect(OSS.GetObjectHttp).toBe(Aliyun.OSS.GetObjectHttp);
+  expect(OSS.bindings).toBe(Aliyun.OSS.bindings);
+  expect(FC.InvokeFunction).toBe(Aliyun.FC.InvokeFunction);
+  expect(RAM.Role).toBe(Aliyun.RAM.Role);
+  expect(RAM.evaluateRamPolicy).toBe(Aliyun.RAM.evaluateRamPolicy);
+  expect(Arn.ossArn).toBe(Aliyun.Arn.ossArn);
+  expect(Bindings.Bind).toBe(Aliyun.AliyunBindings.Bind);
+  expect(Alchemist.stateLifecycle).toBe(Aliyun.Alchemist.stateLifecycle);
   expect(RDS.ServerlessPostgres).toBe(Aliyun.RDS.ServerlessPostgres);
   expect(StateStore.state).toBe(Aliyun.state);
   expect(Protocol.signAcs3Request).toBe(Aliyun.signAcs3Request);
   expect(Protocol.signOss4Request).toBe(Aliyun.signOss4Request);
+  expect(Protocol.presignOss4Url).toBe(Aliyun.presignOss4Url);
 });

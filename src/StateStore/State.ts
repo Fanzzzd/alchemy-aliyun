@@ -14,6 +14,7 @@ import { configureBucket } from "../OSS/Bucket.js";
 import { optional } from "../Lifecycle.js";
 import { invalid, retryTransient } from "../Errors.js";
 import { sha256 } from "../Protocol/common.js";
+import { claim, folderOf, MUTEX_PREFIX } from "./Ownership.js";
 import { randomUUID } from "node:crypto";
 
 export interface StateOptions {
@@ -24,6 +25,11 @@ export interface StateOptions {
   encryption?: StateEncryptionService | Redacted.Redacted<string>;
   credentials?: Credentials;
 }
+/** The bucket that holds state: the one named, or one per account and region. */
+export const stateBucketName = (c: Client, options: Pick<StateOptions, "bucketName">) =>
+  options.bucketName
+    ? Effect.succeed(options.bucketName)
+    : Effect.map(c.accountId, (id) => `alchemy-state-${id}-${c.region}`);
 const wrap = <A, E extends { message: string }>(op: Effect.Effect<A, E>) =>
   op.pipe(
     Effect.mapError((e) =>
@@ -47,7 +53,7 @@ export function bucketObjects(c: Client, bucket: string): BucketObjects {
     );
   // OSS documents create-only PUT, but no portable If-Match on PUT or DELETE.
   // Serialize mutations of one key. Never break another writer's mutex.
-  const guardPrefix = ".alchemy-mutex/";
+  const guardPrefix = MUTEX_PREFIX;
   const guarded = <T>(key: string, mutate: Effect.Effect<T, StateStoreError>) =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
@@ -156,7 +162,7 @@ export function bucketObjects(c: Client, bucket: string): BucketObjects {
 // Versioning or an incompatible endpoint can disable create-only PUT. Probe a
 // disposable key before trusting the store with a deployment lease.
 export const verifyConditions = Effect.fn(function* (o: BucketObjects, prefix: string) {
-  const key = [prefix, ".probe-" + randomUUID()].filter(Boolean).join("/");
+  const key = folderOf(prefix) + ".probe-" + randomUUID();
   const probe = Effect.gen(function* () {
     const first = yield* o.write(key, "first", { ifAbsent: true });
     const fail = new StateStoreError({
@@ -178,11 +184,13 @@ export const makeOssState = (options: StateOptions = {}) =>
     const encryption = yield* StateEncryption;
     const objects = Effect.gen(function* () {
       const c = yield* client(options.region);
-      const b = options.bucketName ?? `alchemy-state-${yield* c.accountId}-${c.region}`;
-      if (options.autoBootstrap && !(yield* optional(c.oss(b, "GET", { bucketInfo: "" }))))
-        yield* configureBucket(c, b, {}, true);
+      const b = yield* stateBucketName(c, options);
+      const create =
+        options.autoBootstrap === true && !(yield* optional(c.oss(b, "GET", { bucketInfo: "" })));
+      if (create) yield* configureBucket(c, b, {}, true);
       const store = bucketObjects(c, b);
       yield* verifyConditions(store, options.prefix ?? "alchemy");
+      if (create) yield* claim(c, b, options.prefix ?? "");
       return store;
     });
     return yield* makeBucketState({

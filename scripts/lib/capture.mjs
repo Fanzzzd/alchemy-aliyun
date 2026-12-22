@@ -1,0 +1,228 @@
+// Runs the built package against a fake `fetch` and keeps every request it
+// sends. The package signs and routes them as it does in production: there is no
+// endpoint override, and nothing between the client and the wire is replaced.
+import { Stack } from "alchemy/Stack";
+import { Stage } from "alchemy/Stage";
+import { Context, Effect, Layer, Redacted } from "effect";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import { z } from "zod";
+import { ACCOUNT, BUCKET, bindingOf, CALLS, OBJECT_PATH, RESOURCES, RPC } from "./scenarios.mjs";
+
+/**
+ * @typedef {import("./wire.mjs").WireRequest & {
+ *   from: string, protocol: string, region: string, account: string,
+ * }} Captured `from` says what sent the request.
+ */
+/**
+ * Where the package runs. The first caller has a long-lived key and does not
+ * know its account, the second one is a role session.
+ */
+const PLACES = [
+  { region: "cn-hongkong", accessKeyId: "audit-key", secret: "audit-secret" },
+  {
+    region: "ap-southeast-1",
+    accessKeyId: "STS.audit",
+    secret: "audit-session-secret",
+    token: "audit-token",
+    accountId: ACCOUNT,
+  },
+];
+/** Where every scenario runs. */
+export const REGIONS = PLACES.map(({ region }) => region);
+/** The callers of captured requests, for checking their signatures. @param {string} accessKeyId */
+export const identify = (accessKeyId) => PLACES.find((p) => p.accessKeyId === accessKeyId);
+
+/** @param {Uint8Array} bytes */
+const textOf = (bytes) => new TextDecoder().decode(bytes);
+/** Just enough of Alibaba Cloud to take the providers through a resource's life. */
+function fakeCloud(region) {
+  const stored = new Map([
+    [`${BUCKET}.oss-${region}.aliyuncs.com${OBJECT_PATH}`, { body: "text", headers: {} }],
+  ]);
+  const answer = (body, status = 200, headers = {}) =>
+    new Response(status === 204 ? null : body, { status, headers });
+  const missing = (method, Code) =>
+    answer(method === "HEAD" ? null : JSON.stringify({ Code, Message: "missing" }), 404);
+
+  const rpc = (action, body) => {
+    // There are no roles and no policies here.
+    if (action === "ListPoliciesForRole" && textOf(body).includes("RoleName="))
+      return missing("POST", "EntityNotExist.Role");
+    if (action === "ListPolicies") return answer('{"Policies":{"Policy":[]},"IsTruncated":false}');
+    return answer(JSON.stringify(action === "GetCallerIdentity" ? { AccountId: ACCOUNT } : {}));
+  };
+  const fc = ({ method, path, body }) => {
+    const sent = body.length && !path.endsWith("/invocations") ? JSON.parse(textOf(body)) : {};
+    if (method === "POST" && !/\/(?:tags-v2|invocations)$/.test(path)) {
+      const { functionName, aliasName, triggerName, domainName } = sent;
+      const name = aliasName ?? triggerName ?? domainName ?? functionName;
+      const row = { functionId: "id", triggerId: "id", state: "Active" };
+      stored.set(`${path}/${name}`, { ...row, lastModifiedTime: "2026-01-01T00:00:00Z", ...sent });
+    }
+    if (method === "PUT") stored.set(path, { ...stored.get(path), ...sent });
+    if (method === "GET" && !stored.has(path)) return missing(method, "NotFound");
+    const row = stored.get(path) ?? {};
+    if (method === "DELETE") stored.delete(path);
+    return answer(JSON.stringify(row));
+  };
+  const oss = ({ method, host, path, search, body, headers }) => {
+    const query = new URLSearchParams(search);
+    const [name] = query.keys();
+    const at = host + path + (path === "/" ? "?" + name : "");
+    if (path === "/" && name === "bucketInfo")
+      return answer(
+        `<BucketInfo><Bucket><StorageClass>Standard</StorageClass><DataRedundancyType>LRS</DataRedundancyType><AccessControlList><Grant>private</Grant></AccessControlList><Location>oss-${region}</Location></Bucket></BucketInfo>`,
+      );
+    if (query.has("list-type"))
+      return answer(
+        '<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>one</Key><ETag>"tag"</ETag><Size>3</Size><LastModified>2026-01-01T00:00:00.000Z</LastModified><StorageClass>Standard</StorageClass></Contents></ListBucketResult>',
+      );
+    if (method === "POST")
+      return answer(
+        `<DeleteResult>${textOf(body)
+          .match(/<Key>.*?<\/Key>/g)
+          .map((key) => `<Deleted>${key}</Deleted>`)
+          .join("")}</DeleteResult>`,
+      );
+    if (headers["x-oss-copy-source"])
+      return answer(
+        '<CopyObjectResult><ETag>"tag"</ETag><LastModified>2026-01-01T00:00:00.000Z</LastModified></CopyObjectResult>',
+      );
+    if (method === "PUT") stored.set(at, { body, headers });
+    const row = stored.get(at);
+    if (method === "DELETE") return (stored.delete(at), answer(null, 204));
+    if (!row) return missing(method, "NoSuchKey");
+    const kept = Object.entries(row.headers).filter(([k]) => /^(content-type|x-oss-meta-)/.test(k));
+    return answer(method === "HEAD" ? null : row.body, 200, {
+      ...Object.fromEntries(kept),
+      etag: '"tag"',
+    });
+  };
+  return (request) => {
+    const action = request.headers["x-acs-action"];
+    if (!action) return oss(request);
+    return request.host.includes(".fc.") ? fc(request) : rpc(action, request.body);
+  };
+}
+
+/** @param {string} url @param {RequestInit} init @returns {Promise<Omit<Captured, "from" | "region" | "account">>} */
+async function onWire(url, init) {
+  const { protocol, host, pathname, search } = new URL(url);
+  return {
+    protocol,
+    method: init.method ?? "GET",
+    host,
+    path: pathname,
+    search: search.slice(1),
+    // `fetch` takes the host from the URL, whatever the headers say.
+    headers: { ...init.headers, host },
+    body: new Uint8Array(init.body ? await new Response(init.body).arrayBuffer() : 0),
+  };
+}
+
+/**
+ * Send every operation the package has, from two regions. The scenarios are in
+ * scenarios.mjs, and `from` is the name of the one that sent a request.
+ * @param {any} root The built package.
+ * @param {{ service: string, action: string }[]} calls The RPC operations in src/, once each. They all
+ *   look the same on the wire, so each is sent through the client itself.
+ * @returns {Promise<{ requests: Captured[], problems: string[] }>}
+ */
+export async function captureRequests(root, calls) {
+  const requests = [];
+  const problems = [];
+  const environmentOf = (context) => Context.get(context, root.AliyunEnvironment);
+  const original = globalThis.fetch;
+  for (const { region, accessKeyId, secret, token, accountId } of PLACES) {
+    const cloud = fakeCloud(region);
+    let from = "";
+    const keep = (request) => {
+      const captured = { ...request, from, region, account: ACCOUNT };
+      requests.push(captured);
+      return captured;
+    };
+    globalThis.fetch = async (url, init) => cloud(keep(await onWire(String(url), init ?? {})));
+    const environment = root.AliyunEnvironment.layer({
+      accessKeyId,
+      accessKeySecret: Redacted.make(secret),
+      ...(token ? { securityToken: Redacted.make(token) } : {}),
+      region,
+      accountId,
+    });
+    const program = Effect.gen(function* () {
+      const context = yield* Layer.build(
+        root.resources.pipe(
+          Layer.provideMerge(environment),
+          Layer.provideMerge(FetchHttpClient.layer),
+        ),
+      );
+      const attempt = (name, effect) => {
+        from = name;
+        return effect.pipe(
+          Effect.provide(context),
+          // Providers derive names in RAM from these.
+          Effect.provideService(Stack, { name: "audit" }),
+          Effect.provideService(Stage, "audit"),
+          Effect.catchCause((cause) =>
+            Effect.sync(() => void problems.push(`${name} could not be run: ${cause}`)),
+          ),
+        );
+      };
+      const registry = context.mapUnsafe;
+      // A client that does not know its account asks before its first FC request. There
+      // is one for the ambient region and one for each region that is named.
+      yield* attempt(
+        "the account of the caller",
+        Effect.forEach([undefined, region], (where) =>
+          Effect.flatMap(environmentOf(context)(where), (client) => client.accountId),
+        ),
+      );
+      for (const { service, action } of calls)
+        yield* attempt(
+          `${service} ${action}`,
+          Effect.gen(function* () {
+            const client = yield* environmentOf(context)();
+            yield* client.rpc(service, action, RPC.params, z.unknown());
+          }),
+        );
+      for (const [id, { create, update }] of Object.entries(RESOURCES)) {
+        const provider = registry.get(id);
+        const same = { id: "Audit", instanceId: "audit", bindings: [] };
+        const second = { ...create, ...update };
+        yield* attempt(
+          id,
+          Effect.gen(function* () {
+            const made = yield* provider.reconcile({ ...same, news: create });
+            const output = yield* provider.reconcile({
+              ...same,
+              news: second,
+              olds: create,
+              output: made,
+            });
+            yield* provider.read({ ...same, olds: second, output });
+            yield* provider.delete({ ...same, olds: second, output });
+          }),
+        );
+      }
+      for (const [name, { to, request, sends, headers, presigned }] of Object.entries(CALLS))
+        yield* attempt(
+          name,
+          Effect.gen(function* () {
+            const call = yield* registry.get(bindingOf(name))(...to, { versioned: true });
+            const result = yield* call(request);
+            const [, method] = sends.split(" ");
+            if (presigned) keep(yield* Effect.promise(() => onWire(result, { method, headers })));
+          }),
+        );
+      for (const id of registry.keys())
+        if (/^Aliyun\.(?:FC|OSS)\./.test(id) && !RESOURCES[id] && !CALLS[id])
+          problems.push(`scripts/lib/scenarios.mjs has no scenario for ${id}`);
+    });
+    try {
+      await Effect.runPromise(Effect.scoped(program));
+    } finally {
+      globalThis.fetch = original;
+    }
+  }
+  return { requests, problems };
+}
