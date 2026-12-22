@@ -1,0 +1,117 @@
+{
+  "name": "alchemy-aliyun",
+  "version": "0.1.0",
+  "description": "Alibaba Cloud (Aliyun) provider for Alchemy v2 and Effect v4: OSS, VPC, RDS Serverless PostgreSQL, Function Compute 3.0, AliDNS, and encrypted OSS state.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Fanzzzd (https://github.com/Fanzzzd)",
+  "keywords": [
+    "alchemy",
+    "aliyun",
+    "alibaba-cloud",
+    "alicloud",
+    "iac",
+    "infrastructure-as-code",
+    "effect",
+    "oss",
+    "rds",
+    "function-compute",
+    "alidns",
+    "vpc"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Fanzzzd/alchemy-aliyun.git"
+  },
+  "homepage": "https://github.com/Fanzzzd/alchemy-aliyun#readme",
+  "bugs": "https://github.com/Fanzzzd/alchemy-aliyun/issues",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "packageManager": "pnpm@10.18.3",
+  "publishConfig": {
+    "access": "public"
+  },
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./FC": {
+      "types": "./dist/FC/index.d.ts",
+      "import": "./dist/FC/index.js"
+    },
+    "./DNS": {
+      "types": "./dist/DNS/index.d.ts",
+      "import": "./dist/DNS/index.js"
+    },
+    "./VPC": {
+      "types": "./dist/VPC/index.d.ts",
+      "import": "./dist/VPC/index.js"
+    },
+    "./OSS": {
+      "types": "./dist/OSS/Bucket.d.ts",
+      "import": "./dist/OSS/Bucket.js"
+    },
+    "./RDS": {
+      "types": "./dist/RDS/ServerlessPostgres.d.ts",
+      "import": "./dist/RDS/ServerlessPostgres.js"
+    },
+    "./StateStore": {
+      "types": "./dist/StateStore/index.d.ts",
+      "import": "./dist/StateStore/index.js"
+    },
+    "./Protocol": {
+      "types": "./dist/Protocol/index.d.ts",
+      "import": "./dist/Protocol/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node scripts/verify-build-artifacts.mjs",
+    "check-types": "pnpm run build && tsc --noEmit",
+    "test": "pnpm run build && vitest run",
+    "lint": "oxlint --deny-warnings src test examples scripts",
+    "format": "oxfmt src test examples scripts",
+    "format:check": "oxfmt --check src test examples scripts",
+    "lint:package": "pnpm run build && publint --strict && attw --pack --profile esm-only",
+    "check:docs": "pnpm run build && node scripts/check-docs-imports.mjs",
+    "test:tarball": "pnpm run build && node scripts/test-tarball-consumer.mjs",
+    "audit:dependencies": "node scripts/audit-dependencies.mjs",
+    "verify": "pnpm run lint && pnpm run format:check && pnpm run check-types && pnpm run test && pnpm run lint:package && pnpm run check:docs && pnpm run test:tarball",
+    "changeset": "changeset",
+    "version-packages": "changeset version",
+    "release": "changeset publish",
+    "prepublishOnly": "pnpm run build"
+  },
+  "dependencies": {
+    "fast-xml-parser": "^5.12.1",
+    "zod": "^4.6.7"
+  },
+  "peerDependencies": {
+    "alchemy": "^2.0.0-beta.88",
+    "effect": "~4.2.0"
+  },
+  "devDependencies": {
+    "@arethetypeswrong/cli": "^0.18.6",
+    "@changesets/changelog-github": "^2.0.1",
+    "@changesets/cli": "^3.2.0",
+    "@effect/platform-node": "4.2.1",
+    "@types/node": "^24.12.4",
+    "alchemy": "2.0.0-beta.88",
+    "effect": "4.2.1",
+    "oxfmt": "^0.84.0",
+    "oxlint": "^1.99.0",
+    "publint": "^0.3.25",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

@@ -1,0 +1,9 @@
+node_modules/
+dist/
+coverage/
+*.tgz
+.alchemy/
+.env
+.env.*
+!.env.example
+.DS_Store

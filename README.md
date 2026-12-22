@@ -1,0 +1,120 @@
+# alchemy-aliyun
+
+Alibaba Cloud (Aliyun) provider for [Alchemy v2](https://github.com/alchemy-run/alchemy) and [Effect v4](https://effect.website).
+
+Zero Alibaba Cloud SDK dependencies. Native `ACS3-HMAC-SHA256` and `OSS4-HMAC-SHA256` request signing built on Node `crypto`, Effect `HttpClient`, and Zod response decoding.
+
+> **Status:** Targets `alchemy@2.0.0-beta.88` and `effect@~4.2.0` on Node.js `>= 22.13.0`. Protocol contracts are validated against Alibaba Cloud OpenAPI specifications, official SDK wire models, and a strict local mock Alibaba Cloud server running Alchemy's real planner, reconciler, drift scanner, and state codec. Live Alibaba Cloud account deployment has not been run in CI.
+
+## Install
+
+```bash
+pnpm add alchemy-aliyun alchemy effect @effect/platform-node
+```
+
+`alchemy` and `effect` are peer dependencies so your stack shares a single Effect runtime and Alchemy provider registry (use `@effect/platform-bun` instead of `@effect/platform-node` when running on Bun).
+
+## Quickstart
+
+```ts
+import * as Alchemy from "alchemy";
+import * as Aliyun from "alchemy-aliyun";
+import { Effect } from "effect";
+
+export default Alchemy.Stack(
+  "example",
+  {
+    providers: Aliyun.providers(),
+    state: Aliyun.state({ autoBootstrap: true }),
+  },
+  Effect.gen(function* () {
+    const bucket = yield* Aliyun.OSS.Bucket("Uploads", {
+      region: "cn-hongkong",
+    });
+
+    return {
+      bucket: bucket.bucketName,
+      internalEndpoint: bucket.internalEndpoint,
+      publicEndpoint: bucket.publicEndpoint,
+    };
+  }),
+);
+```
+
+See [examples/basic/alchemy.run.ts](./examples/basic/alchemy.run.ts) and [examples/fullstack/](./examples/fullstack/README.md) ([alchemy.run.ts](./examples/fullstack/alchemy.run.ts)) for complete runnable stack definitions (VPC, VSwitch, SecurityGroup, OSS, RDS Serverless PostgreSQL, Function Compute 3.0 Web + Timer triggers, AliDNS, and HTTPS CustomDomain).
+
+## Subpath exports
+
+Import from the root namespace or individual service modules:
+
+```ts
+import * as Aliyun from "alchemy-aliyun";
+import * as OSS from "alchemy-aliyun/OSS";
+import * as VPC from "alchemy-aliyun/VPC";
+import * as RDS from "alchemy-aliyun/RDS";
+import * as FC from "alchemy-aliyun/FC";
+import * as DNS from "alchemy-aliyun/DNS";
+import * as StateStore from "alchemy-aliyun/StateStore";
+import * as Protocol from "alchemy-aliyun/Protocol";
+```
+
+## Authentication and configuration
+
+Credentials resolve on demand, clients are cached per region, and unnamed resources receive deterministic Alchemy physical names.
+
+| Environment variable | Purpose |
+| --- | --- |
+| `ALIBABA_CLOUD_ACCESS_KEY_ID`, `ALIBABA_CLOUD_ACCESS_KEY_SECRET` | RAM AccessKey credentials or temporary STS credentials |
+| `ALIBABA_CLOUD_SECURITY_TOKEN` | Session token for temporary STS credentials |
+| `ALIBABA_CLOUD_ACCOUNT_ID` | Optional; resolved via STS `GetCallerIdentity` on demand |
+| `ALIBABA_CLOUD_REGION_ID` | Default region (`cn-hongkong` when omitted); individual resources can override `region` |
+| `ALIBABA_CLOUD_ENDPOINT_OVERRIDE` | Loopback HTTP mock endpoint only (`localhost`, `127.0.0.1`, `[::1]`). Never use with live credentials |
+| `ALCHEMY_STATE_PASSPHRASE` | Protects sealed secret data keys stored in OSS state; keep an off-stack backup |
+
+For programmatic credentials, pass `Aliyun.providers(credentials)` or provide `Aliyun.AliyunEnvironment.layer(credentials)` to `Aliyun.resources`. Supply secrets as `Redacted.make(value)` or `Config.Redacted(...)` so Alchemy seals them before writing state.
+
+## Resources
+
+| API | Capabilities |
+| --- | --- |
+| `OSS.Bucket` | Private ACL, public access block, AES256 encryption, Standard/LRS defaults, ZRS/IA/Archive storage classes, CORS, lifecycle expiration rules, tags, virtual-hosted internal/public/S3-compatible endpoints, opt-in `forceDestroy` |
+| `VPC.Vpc`, `VPC.VSwitch`, `VPC.SecurityGroup` | VPC networking and declarative ECS IPv4 ingress reconciliation (revokes undeclared IPv4 ingress rules before authorizing new rules; supports `adoptId`) |
+| `RDS.ServerlessPostgres` | PostgreSQL 17.0 Serverless (`serverless_basic` / `serverless_standard`), 0.5 to 2+ RCU elastic scaling, `autoPause`, `switchForce`, split disk expansion and serverless spec updates, VPC-only endpoint, TLS (`ssl: { enabled: true, caType: "aliyun" }`), deletion protection, automatic owner account, database, and `DBOwner` privilege reconciliation |
+| `FC.Function` | Node.js, custom runtime (`custom.debian12`), or container image; inline base64 ZIP, ZIP bytes, or OSS code object (`codeHash` drives local diffs; optional decimal `crc64Checksum` sent to FC); VPC attachment, RAM execution role, tags, and Redacted environment secrets |
+| `FC.Trigger`, `FC.CustomDomain` | HTTP and timer triggers, custom domain routes, HTTPS certificates, TLS minimum version, and WAF configuration |
+| `DNS.Record`, `DNS.RecordSet`, `DNS.Adapter` | Global AliDNS (`alidns.aliyuncs.com`) record management, Alchemy `DNS.Adapter({ zone })` for aliases, alias sets, and DNS-01 TXT records, longest-suffix zone inference, and case/trailing-dot normalization |
+
+### Adoption and safety contracts
+
+- Existing named resources require explicit adoption (`adoptId` for VPC, VSwitch, SecurityGroup, and RDS; Alchemy `--adopt` for named OSS, FC, and DNS resources). Verify existing resource properties before adopting.
+- `RDS.ServerlessPostgres` rejects storage shrinking and refuses replacement or deletion while `deletionProtection` is enabled; apply `deletionProtection: false` in a separate deployment first.
+- Omitting `ssl` on `RDS.ServerlessPostgres` disables TLS (`sslEnabled: false`), including on adoption. Keep `ssl: { enabled: true }` in the declaration to retain TLS.
+- `RDS.ServerlessPostgres` creates missing accounts and databases and calls `rds:GrantAccountPrivilege` (`DBOwner`) when an account is recreated or reported without ownership on the target database.
+
+## Encrypted OSS state
+
+`Aliyun.state({ bucketName, prefix, region, encryption, autoBootstrap })` combines `makeOssState` with Alchemy's `BucketState` codec. Default bucket name is `alchemy-state-<accountId>-<region>` (auto-bootstrap is opt-in).
+
+Use a dedicated private bucket with **versioning never enabled**. Alibaba Cloud OSS disables `x-oss-forbid-overwrite` create-only writes on buckets that have or previously had versioning enabled. Before writing state, the store verifies create-only write and delete semantics, serializes mutations under `.alchemy-mutex/<sha256>` with ownership-verified release retries, and enforces ETag version checks. If a process crashes while holding a mutex, stop all deployers, inspect the state object, and remove only the abandoned mutex object before retrying.
+
+## Minimal RAM permissions
+
+Grant the deployer RAM user only the services your stack uses:
+
+- **STS:** `sts:GetCallerIdentity`
+- **OSS (state and buckets):** `oss:PutBucket`, `oss:GetBucketInfo`, `oss:DeleteBucket`, `oss:PutBucketAcl`, `oss:PutBucketPublicAccessBlock`, `oss:GetBucketPublicAccessBlock`, `oss:PutBucketEncryption`, `oss:GetBucketEncryption`, `oss:PutBucketCors`, `oss:GetBucketCors`, `oss:DeleteBucketCors`, `oss:PutBucketLifecycle`, `oss:GetBucketLifecycle`, `oss:DeleteBucketLifecycle`, `oss:PutBucketTagging`, `oss:GetBucketTagging`, `oss:DeleteBucketTagging`, `oss:ListObjects`, `oss:GetObject`, `oss:PutObject`, `oss:DeleteObject`
+- **VPC / ECS:** `vpc:CreateVpc`, `vpc:DescribeVpcs`, `vpc:ModifyVpcAttribute`, `vpc:DeleteVpc`, `vpc:CreateVSwitch`, `vpc:DescribeVSwitches`, `vpc:ModifyVSwitchAttribute`, `vpc:DeleteVSwitch`, `ecs:CreateSecurityGroup`, `ecs:DescribeSecurityGroups`, `ecs:DescribeSecurityGroupAttribute`, `ecs:ModifySecurityGroupAttribute`, `ecs:AuthorizeSecurityGroup`, `ecs:RevokeSecurityGroup`, `ecs:DeleteSecurityGroup`
+- **RDS:** `rds:CreateDBInstance`, `rds:DescribeDBInstanceAttribute`, `rds:ModifyDBInstanceSpec`, `rds:ModifyDBInstanceSSL`, `rds:DescribeDBInstanceSSL`, `rds:ModifyDBInstanceDeletionProtection`, `rds:ModifySecurityIps`, `rds:DescribeAccounts`, `rds:CreateAccount`, `rds:ResetAccountPassword`, `rds:GrantAccountPrivilege`, `rds:DescribeDatabases`, `rds:CreateDatabase`, `rds:DeleteDBInstance`
+- **FC 3.0:** `fc:CreateFunction`, `fc:GetFunction`, `fc:UpdateFunction`, `fc:DeleteFunction`, `fc:TagResources`, `fc:UntagResources`, `fc:CreateTrigger`, `fc:GetTrigger`, `fc:UpdateTrigger`, `fc:DeleteTrigger`, `fc:CreateCustomDomain`, `fc:GetCustomDomain`, `fc:UpdateCustomDomain`, `fc:DeleteCustomDomain`, plus `ram:PassRole` for the function execution role
+- **AliDNS:** `alidns:DescribeDomains`, `alidns:DescribeDomainRecords`, `alidns:DescribeDomainRecordInfo`, `alidns:AddDomainRecord`, `alidns:UpdateDomainRecord`, `alidns:DeleteDomainRecord`
+
+## Development
+
+```bash
+pnpm install --frozen-lockfile
+pnpm run verify
+```
+
+## License
+
+[MIT](./LICENSE)
