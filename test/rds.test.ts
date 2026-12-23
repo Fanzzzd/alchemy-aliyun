@@ -556,9 +556,13 @@ it("manages SSL through the DB proxy API for Serverless .rwlb. endpoints", async
     cloud.proxyStatusResponses.push({ DBProxyInstanceStatus: "Restarting", ...proxyEndpoint });
     expect(Alchemist.Drift.hasDrift(await drift(false))).toBe(false);
 
-    // Wrong CN cert when SSL is disabled must still report drift and disable with DbProxySslEnabled=0.
+    // Wrong CN cert when SSL is disabled must still report drift even if the first proxy read omits endpoints.
     row.ProxySSLEnabled = "1";
     row.ProxySSLHost = "other.rwlb.cnhk.rds.aliyuncs.com";
+    cloud.proxyStatusResponses.push(
+      { DBProxyInstanceStatus: "Running" },
+      { DBProxyInstanceStatus: "Running", ...proxyEndpoint },
+    );
     const wrongCnDisabledScan = await drift(false);
     expect(wrongCnDisabledScan.resources[0]).toMatchObject({
       status: "drifted",
@@ -589,7 +593,7 @@ it("manages SSL through the DB proxy API for Serverless .rwlb. endpoints", async
   } finally {
     cloud.close();
   }
-}, 20000);
+}, 30000);
 
 it("reads PostgreSQL database ownership from DescribeDatabases when DescribeAccounts returns an empty list", async () => {
   const cloud = await mockAlibabaCloud();

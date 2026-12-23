@@ -343,8 +343,13 @@ const readSslEnabled = Effect.fn(function* (
   desiredEnabled: boolean,
 ) {
   if (isProxyEndpoint(attr, host)) {
-    const status = yield* proxySslStatus(c, DBInstanceId, host);
-    return desiredEnabled ? status.settled && status.active : status.hasCert;
+    const read = proxySslStatus(c, DBInstanceId, host);
+    const initial = yield* read;
+    if (desiredEnabled) return initial.settled && initial.active;
+    const resolved = initial.endpointId
+      ? initial
+      : yield* poll("RDS proxy endpoint lookup", read, (s) => s.endpointId !== undefined, 5);
+    return resolved.hasCert;
   }
   return protectsEndpoint(yield* sslStatus(c, DBInstanceId), host);
 });
