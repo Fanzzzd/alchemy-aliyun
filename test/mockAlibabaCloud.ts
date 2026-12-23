@@ -58,6 +58,8 @@ type Bucket = {
   redundancy: string;
 };
 const version = (s: string | Buffer) => '"' + createHash("md5").update(s).digest("hex") + '"';
+const futureSslExpiry = () =>
+  new Date(Date.now() + 365 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z");
 const LAST_MODIFIED = "2026-01-02T03:04:05.000Z";
 const storedHeader =
   /^(x-oss-meta-.+|content-type|cache-control|content-disposition|content-encoding)$/;
@@ -134,8 +136,6 @@ export async function mockAlibabaCloud() {
     };
   }> = [];
   const proxySslChanges: Form[] = [];
-  const futureSslExpiry = () =>
-    new Date(Date.now() + 365 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z");
   const tagCalls: Row[] = [];
   let serial = 0;
   const id = () => String(++serial);

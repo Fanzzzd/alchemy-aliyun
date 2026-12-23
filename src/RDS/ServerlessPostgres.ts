@@ -298,17 +298,14 @@ const proxySslStatus = Effect.fn(function* (c: Client, DBInstanceId: string, hos
       Boolean(item.DBProxyEndpointName?.trim()),
   );
   const endpointId = endpoint?.DBProxyEndpointName?.trim();
-  if (!endpointId) {
-    if (!proxySettled)
-      return {
-        endpointId: undefined,
-        settled: false,
-        active: false,
-        expired: false,
-        hasCert: false,
-      };
-    return yield* invalid(`Missing RDS proxy endpoint for ${host} on ${DBInstanceId}`);
-  }
+  if (!endpointId)
+    return {
+      endpointId: undefined,
+      settled: false,
+      active: false,
+      expired: false,
+      hasCert: false,
+    };
   const certs = yield* c.rpc(
     "rds",
     "GetDbProxyInstanceSsl",
@@ -347,7 +344,7 @@ const readSslEnabled = Effect.fn(function* (
 ) {
   if (isProxyEndpoint(attr, host)) {
     const status = yield* proxySslStatus(c, DBInstanceId, host);
-    return desiredEnabled ? status.settled && status.active : !status.settled || status.hasCert;
+    return desiredEnabled ? status.settled && status.active : status.hasCert;
   }
   return protectsEndpoint(yield* sslStatus(c, DBInstanceId), host);
 });

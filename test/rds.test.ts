@@ -552,6 +552,10 @@ it("manages SSL through the DB proxy API for Serverless .rwlb. endpoints", async
     ]);
     expect(Alchemist.Drift.hasDrift(await drift(false))).toBe(false);
 
+    // Non-running proxy with no cert must not falsely report SSL as enabled.
+    cloud.proxyStatusResponses.push({ DBProxyInstanceStatus: "Restarting", ...proxyEndpoint });
+    expect(Alchemist.Drift.hasDrift(await drift(false))).toBe(false);
+
     // Wrong CN cert when SSL is disabled must still report drift and disable with DbProxySslEnabled=0.
     row.ProxySSLEnabled = "1";
     row.ProxySSLHost = "other.rwlb.cnhk.rds.aliyuncs.com";
@@ -570,11 +574,12 @@ it("manages SSL through the DB proxy API for Serverless .rwlb. endpoints", async
     ]);
     expect(Alchemist.Drift.hasDrift(await drift(false))).toBe(false);
 
-    // Pre-existing SSL_MODIFYING (with omitted endpoints) waits to settle and avoids duplicate calls.
+    // Pre-existing SSL_MODIFYING or Running with transiently omitted endpoints waits to settle without duplicate calls.
     row.ProxySSLEnabled = "1";
     row.ProxySSLHost = initial.host;
     cloud.proxyStatusResponses.push(
       { DBProxyInstanceStatus: "SSL_MODIFYING" },
+      { DBProxyInstanceStatus: "Running" },
       { DBProxyInstanceStatus: "Running", ...proxyEndpoint },
     );
     const settledOut = await deploy(true);
