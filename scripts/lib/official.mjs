@@ -52,7 +52,7 @@ const RPC = {
   kvstore:
     "CreateInstance DeleteInstance DescribeInstanceAttribute DescribeInstanceSSL DescribeInstances DescribeSecurityIps ModifyInstanceAttribute ModifyInstanceSSL ModifyInstanceSpec ModifySecurityIps ResetAccountPassword",
   ram: "AddUserToGroup AttachPolicyToGroup AttachPolicyToRole AttachPolicyToUser CreateAccessKey CreateGroup CreatePolicy CreatePolicyVersion CreateRole CreateUser DeleteAccessKey DeleteGroup DeletePolicy DeletePolicyVersion DeleteRole DeleteUser DetachPolicyFromGroup DetachPolicyFromRole DetachPolicyFromUser GetGroup GetPolicy GetRole GetUser ListAccessKeys ListEntitiesForPolicy ListGroupsForUser ListPolicies ListPoliciesForGroup ListPoliciesForRole ListPoliciesForUser ListPolicyVersions RemoveUserFromGroup UpdateAccessKey UpdateGroup UpdatePolicyDescription UpdateRole UpdateUser",
-  rds: "CreateAccount CreateDBInstance CreateDatabase DeleteDBInstance DescribeAccounts DescribeDBInstanceAttribute DescribeDBInstanceSSL DescribeDatabases GrantAccountPrivilege ModifyDBInstanceDeletionProtection ModifyDBInstanceSSL ModifyDBInstanceSpec ModifySecurityIps ResetAccountPassword",
+  rds: "CreateAccount CreateDBInstance CreateDatabase DeleteDBInstance DescribeAccounts DescribeDBInstanceAttribute DescribeDBInstanceSSL DescribeDBProxy DescribeDatabases GetDbProxyInstanceSsl GrantAccountPrivilege ModifyDBInstanceDeletionProtection ModifyDBInstanceSSL ModifyDBInstanceSpec ModifyDbProxyInstanceSsl ModifySecurityIps ResetAccountPassword",
   sts: "AssumeRole GetCallerIdentity",
   vpc: "AllocateEipAddress AssociateEipAddress AssociateRouteTable CreateNatGateway CreateRouteEntry CreateRouteTable CreateSnatEntry CreateVSwitch CreateVpc DeleteNatGateway DeleteRouteEntry DeleteRouteTable DeleteSnatEntry DeleteVSwitch DeleteVpc DescribeEipAddresses DescribeNatGateways DescribeRouteEntryList DescribeRouteTableList DescribeSnatTableEntries DescribeVSwitches DescribeVpcs ModifyEipAddressAttribute ModifyNatGatewayAttribute ModifyRouteEntry ModifyRouteTableAttributes ModifySnatEntry ModifyVSwitchAttribute ModifyVpcAttribute ReleaseEipAddress UnassociateEipAddress UnassociateRouteTable",
 };
@@ -557,11 +557,14 @@ const LISTED_ON = {
     DescribeAccounts: DATABASE,
     DescribeDBInstanceAttribute: DATABASE,
     DescribeDBInstanceSSL: DATABASE,
+    DescribeDBProxy: DATABASE,
     DescribeDatabases: DATABASE,
+    GetDbProxyInstanceSsl: "dbinstance/{DbInstanceId}",
     GrantAccountPrivilege: DATABASE,
     ModifyDBInstanceDeletionProtection: DATABASE,
     ModifyDBInstanceSSL: DATABASE,
     ModifyDBInstanceSpec: DATABASE,
+    ModifyDbProxyInstanceSsl: "dbinstance/{DbInstanceId}",
     ModifySecurityIps: DATABASE,
     ResetAccountPassword: DATABASE,
   },

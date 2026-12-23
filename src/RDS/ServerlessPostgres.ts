@@ -115,9 +115,56 @@ const accounts = z.object({
 });
 const databases = z.object({
   Databases: z.object({
-    Database: z.array(z.object({ DBName: z.string(), DBStatus: z.string() })),
+    Database: z.array(
+      z.object({
+        DBName: z.string(),
+        DBStatus: z.string(),
+        Accounts: z
+          .object({
+            AccountPrivilegeInfo: z
+              .array(
+                z.object({
+                  Account: z.string(),
+                  AccountPrivilege: z.string(),
+                }),
+              )
+              .nullish(),
+          })
+          .nullish(),
+      }),
+    ),
   }),
 });
+const isOwnerPrivilege = (privilege: string) => /^(?:dbowner|all)$/i.test(privilege.trim());
+function hasOwnership(
+  account:
+    | {
+        privileges?: ReadonlyArray<{ DBName: string; AccountPrivilege: string }> | null;
+      }
+    | undefined,
+  database:
+    | {
+        accounts?: ReadonlyArray<{ Account: string; AccountPrivilege: string }> | null;
+      }
+    | undefined,
+  p: Pick<Props, "database" | "username">,
+): boolean | undefined {
+  // RDS PostgreSQL often returns an empty DatabasePrivilege array from DescribeAccounts
+  // and reports the database owner under DescribeDatabases.Accounts.AccountPrivilegeInfo.
+  if (
+    account?.privileges?.some(
+      (grant) => grant.DBName === p.database && isOwnerPrivilege(grant.AccountPrivilege),
+    ) ||
+    database?.accounts?.some(
+      (grant) => grant.Account === p.username && isOwnerPrivilege(grant.AccountPrivilege),
+    )
+  )
+    return true;
+  // Missing privilege metadata on both responses is inconclusive. An explicit
+  // list without a matching grant means this account does not own the database.
+  if (account?.privileges == null && database?.accounts == null) return undefined;
+  return false;
+}
 function databaseResources(c: Client, DBInstanceId: string, p: Props) {
   const accountStatus = c
     .rpc("rds", "DescribeAccounts", { DBInstanceId, AccountName: p.username }, accounts)
@@ -125,21 +172,25 @@ function databaseResources(c: Client, DBInstanceId: string, p: Props) {
       Effect.map(({ Accounts }) => {
         const account = Accounts.DBInstanceAccount.find((a) => a.AccountName === p.username);
         if (!account) return;
-        // Missing privilege metadata is inconclusive. An explicit empty list
-        // means this account has no grant for the target database.
-        const privileges = account.DatabasePrivileges?.DatabasePrivilege;
         return {
           available: account.AccountStatus === "Available",
-          ownsDatabase: privileges?.some(
-            (grant) => grant.DBName === p.database && grant.AccountPrivilege === "DBOwner",
-          ),
+          privileges: account.DatabasePrivileges?.DatabasePrivilege,
         };
       }),
     );
-  const databaseStatus = c
+  const databaseInfo = c
     .rpc("rds", "DescribeDatabases", { DBInstanceId, DBName: p.database }, databases)
-    .pipe(Effect.map((r) => r.Databases.Database.find((d) => d.DBName === p.database)?.DBStatus));
-  return { accountStatus, databaseStatus };
+    .pipe(
+      Effect.map((r) => {
+        const db = r.Databases.Database.find((d) => d.DBName === p.database);
+        if (!db) return;
+        return {
+          status: db.DBStatus,
+          accounts: db.Accounts?.AccountPrivilegeInfo,
+        };
+      }),
+    );
+  return { accountStatus, databaseInfo };
 }
 const attributes = z.object({
   Items: z.object({
@@ -147,6 +198,7 @@ const attributes = z.object({
       z.object({
         DBInstanceStatus: z.string(),
         ConnectionString: z.string().optional(),
+        ProxyType: z.coerce.number().optional(),
         Port: z.coerce.number().optional(),
         DBInstanceStorage: z.coerce.number(),
         DBInstanceStorageType: z.string().nullish(),
@@ -187,12 +239,161 @@ const protectsEndpoint = (status: SslStatus, host: string) =>
   status.ConnectionString === host &&
   settled(status);
 
+const proxyResponse = z.object({
+  DBProxyInstanceStatus: z.string().nullish(),
+  DBProxyConnectStringItems: z
+    .object({
+      DBProxyConnectStringItems: z
+        .array(
+          z.object({
+            DBProxyConnectString: z.string().nullish(),
+            DBProxyEndpointName: z.string().nullish(),
+          }),
+        )
+        .nullish(),
+    })
+    .nullish(),
+});
+const proxySslResponse = z.object({
+  DbProxyCertListItems: z
+    .object({
+      DbProxyCertListItems: z
+        .array(
+          z.object({
+            EndpointName: z.string().nullish(),
+            CertCommonName: z.string().nullish(),
+            SslExpiredTime: z.string().nullish(),
+          }),
+        )
+        .nullish(),
+    })
+    .nullish(),
+});
+const parseSslExpiredTime = (value: string | null | undefined): number | undefined => {
+  const trimmed = value?.trim();
+  if (!trimmed) return;
+  const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)
+    ? `${trimmed.replace(" ", "T")}Z`
+    : trimmed;
+  const timestamp = Date.parse(iso);
+  return Number.isNaN(timestamp) ? undefined : timestamp;
+};
+// RDS PostgreSQL Serverless exposes its VPC address through a built-in database proxy
+// (.rwlb.*.rds.aliyuncs.com, ProxyType 2), whose TLS is managed by the proxy SSL APIs.
+const isProxyEndpoint = (attr: Pick<Instance, "ProxyType">, host: string) =>
+  attr.ProxyType === 2 || /\.rwlb\./i.test(host);
+
+const proxySslStatus = Effect.fn(function* (c: Client, DBInstanceId: string, host: string) {
+  const proxy = yield* c.rpc(
+    "rds",
+    "DescribeDBProxy",
+    { DBInstanceId, RegionId: c.region },
+    proxyResponse,
+  );
+  const proxySettled = (proxy.DBProxyInstanceStatus?.trim().toLowerCase() ?? "") === "running";
+  const target = host.trim().toLowerCase();
+  const endpoint = proxy.DBProxyConnectStringItems?.DBProxyConnectStringItems?.find(
+    (item) =>
+      item.DBProxyConnectString?.trim().toLowerCase() === target &&
+      Boolean(item.DBProxyEndpointName?.trim()),
+  );
+  const endpointId = endpoint?.DBProxyEndpointName?.trim();
+  if (!endpointId) {
+    if (!proxySettled)
+      return {
+        endpointId: undefined,
+        settled: false,
+        active: false,
+        expired: false,
+        hasCert: false,
+      };
+    return yield* invalid(`Missing RDS proxy endpoint for ${host} on ${DBInstanceId}`);
+  }
+  const certs = yield* c.rpc(
+    "rds",
+    "GetDbProxyInstanceSsl",
+    { DbInstanceId: DBInstanceId, RegionId: c.region },
+    proxySslResponse,
+  );
+  const items = (certs.DbProxyCertListItems?.DbProxyCertListItems ?? []).filter(
+    (item) => !item.EndpointName || item.EndpointName === endpointId,
+  );
+  const now = Date.now();
+  const matchingItems = items.filter(
+    (item) => item.CertCommonName?.trim().toLowerCase() === target,
+  );
+  const active = matchingItems.some((item) => {
+    const expiresAt = parseSslExpiredTime(item.SslExpiredTime);
+    return expiresAt !== undefined && expiresAt > now;
+  });
+  const expired =
+    !active &&
+    matchingItems.some((item) => {
+      const expiresAt = parseSslExpiredTime(item.SslExpiredTime);
+      return expiresAt !== undefined && expiresAt <= now;
+    });
+  const hasCert = items.some((item) =>
+    Boolean(item.CertCommonName?.trim() || item.SslExpiredTime?.trim()),
+  );
+  return { endpointId, settled: proxySettled, active, expired, hasCert };
+});
+
+const readSslEnabled = Effect.fn(function* (
+  c: Client,
+  DBInstanceId: string,
+  attr: Pick<Instance, "ProxyType">,
+  host: string,
+  desiredEnabled: boolean,
+) {
+  if (isProxyEndpoint(attr, host)) {
+    const status = yield* proxySslStatus(c, DBInstanceId, host);
+    return desiredEnabled ? status.settled && status.active : !status.settled || status.hasCert;
+  }
+  return protectsEndpoint(yield* sslStatus(c, DBInstanceId), host);
+});
+
+const configureProxySsl = Effect.fn(function* (
+  c: Client,
+  DBInstanceId: string,
+  host: string,
+  ssl: NonNullable<Props["ssl"]>,
+) {
+  const read = proxySslStatus(c, DBInstanceId, host);
+  const matches = (s: { settled: boolean; active: boolean; hasCert: boolean }) =>
+    s.settled && (ssl.enabled ? s.active : !s.hasCert);
+  const initial = yield* read;
+  const current = !initial.settled
+    ? yield* poll("Pending RDS proxy SSL change", read, (s) => s.settled, 45)
+    : initial;
+  if (matches(current)) return { enabled: current.settled && current.active, host };
+  if (!current.endpointId)
+    return yield* invalid(`Missing RDS proxy endpoint for ${host} on ${DBInstanceId}`);
+  const action = !ssl.enabled ? "0" : current.expired ? "2" : "1";
+  yield* c.rpc(
+    "rds",
+    "ModifyDbProxyInstanceSsl",
+    {
+      DbInstanceId: DBInstanceId,
+      DbProxyEndpointId: current.endpointId,
+      DbProxyConnectString: host,
+      DbProxySslEnabled: action,
+      RegionId: c.region,
+    },
+    z.unknown(),
+  );
+  const done = yield* poll("RDS proxy SSL configuration", read, matches, 45);
+  return { enabled: done.settled && done.active, host };
+});
+
 const configureSsl = Effect.fn(function* (
   c: Client,
   DBInstanceId: string,
+  attr: Pick<Instance, "ProxyType">,
   ConnectionString: string,
   ssl: NonNullable<Props["ssl"]>,
 ) {
+  if (isProxyEndpoint(attr, ConnectionString))
+    return yield* configureProxySsl(c, DBInstanceId, ConnectionString, ssl);
   const read = sslStatus(c, DBInstanceId);
   const matches = (s: SslStatus) =>
     ssl.enabled ? protectsEndpoint(s, ConnectionString) : settled(s) && !s.SSLEnabled;
@@ -210,7 +411,8 @@ const configureSsl = Effect.fn(function* (
     initial.LastModifyStatus === "setting"
       ? yield* poll("Pending RDS SSL change", checked, (s) => s.LastModifyStatus !== "setting", 45)
       : initial;
-  if (matches(current)) return current;
+  if (matches(current))
+    return { enabled: protectsEndpoint(current, ConnectionString), host: ConnectionString };
   yield* c.rpc(
     "rds",
     "ModifyDBInstanceSSL",
@@ -222,7 +424,8 @@ const configureSsl = Effect.fn(function* (
     },
     z.unknown(),
   );
-  return yield* poll("RDS SSL configuration", checked, matches, 45);
+  const done = yield* poll("RDS SSL configuration", checked, matches, 45);
+  return { enabled: protectsEndpoint(done, ConnectionString), host: ConnectionString };
 });
 type Instance = z.infer<typeof attributes>["Items"]["DBInstanceAttribute"][number];
 const matchesScaling = (
@@ -316,13 +519,15 @@ export const postgresProvider = provider(ServerlessPostgres, (client) => ({
         a = yield* previous ? describe(c, id) : ifItFits(adoptable(c, olds));
       if (!a) return;
       const attrs = yield* toAttributes(c, id, olds, a);
-      const { accountStatus, databaseStatus } = databaseResources(c, id, olds);
+      const { accountStatus, databaseInfo } = databaseResources(c, id, olds);
       const account = yield* accountStatus;
+      const database = yield* databaseInfo;
+      const ownsDatabase = hasOwnership(account, database, olds);
       const live = {
         ...attrs,
-        sslEnabled: protectsEndpoint(yield* sslStatus(c, id), attrs.vpcHost),
-        accountReady: Boolean(account?.available && account.ownsDatabase !== false),
-        databaseReady: (yield* databaseStatus) === "Running",
+        sslEnabled: yield* readSslEnabled(c, id, a, attrs.vpcHost, defaults(olds).ssl.enabled),
+        accountReady: Boolean(account?.available && ownsDatabase !== false),
+        databaseReady: database?.status === "Running",
       };
       return previous ? live : Unowned(live);
     }),
@@ -427,7 +632,7 @@ export const postgresProvider = provider(ServerlessPostgres, (client) => ({
       }
       if (!existing?.ConnectionString)
         return yield* invalid("Missing RDS endpoint after specification change");
-      const ssl = yield* configureSsl(c, DBInstanceId, existing.ConnectionString, p.ssl);
+      const ssl = yield* configureSsl(c, DBInstanceId, existing, existing.ConnectionString, p.ssl);
       yield* wait;
       if (
         previous &&
@@ -456,7 +661,7 @@ export const postgresProvider = provider(ServerlessPostgres, (client) => ({
         AccountName: p.username,
         AccountPassword: Redacted.value(p.password),
       };
-      const { accountStatus, databaseStatus } = databaseResources(c, DBInstanceId, p);
+      const { accountStatus, databaseInfo } = databaseResources(c, DBInstanceId, p);
       const existingAccount = yield* accountStatus;
       if (!existingAccount)
         yield* c.rpc("rds", "CreateAccount", { ...account, AccountType: "Normal" }, z.unknown());
@@ -464,7 +669,7 @@ export const postgresProvider = provider(ServerlessPostgres, (client) => ({
         yield* poll("RDS account creation", accountStatus, (s) => s?.available === true);
       if (existingAccount && olds && !deepEqual(olds.password, p.password))
         yield* c.rpc("rds", "ResetAccountPassword", account, z.unknown());
-      const existingDatabase = yield* databaseStatus;
+      const existingDatabase = yield* databaseInfo;
       const owner = {
         DBInstanceId,
         DBName: p.database,
@@ -478,12 +683,13 @@ export const postgresProvider = provider(ServerlessPostgres, (client) => ({
           { ...owner, CharacterSetName: "UTF8,C,en_US.utf8" },
           z.unknown(),
         );
-      if (existingDatabase !== "Running")
-        yield* poll("RDS database creation", databaseStatus, (s) => s === "Running");
+      if (existingDatabase?.status !== "Running")
+        yield* poll("RDS database creation", databaseInfo, (s) => s?.status === "Running");
 
       // CreateDatabase grants ownership only for a new database. An adopted
       // database or a recreated account needs its own explicit grant.
-      if (existingDatabase && (!existingAccount || existingAccount.ownsDatabase === false))
+      const ownsDatabase = hasOwnership(existingAccount, existingDatabase, p);
+      if (existingDatabase && (!existingAccount || ownsDatabase === false))
         yield* c.rpc("rds", "GrantAccountPrivilege", owner, z.unknown());
 
       const live = yield* wait;
@@ -491,7 +697,7 @@ export const postgresProvider = provider(ServerlessPostgres, (client) => ({
       const attrs = yield* toAttributes(c, DBInstanceId, p, live);
       return {
         ...attrs,
-        sslEnabled: protectsEndpoint(ssl, attrs.vpcHost),
+        sslEnabled: ssl.enabled && ssl.host.toLowerCase() === attrs.vpcHost.toLowerCase(),
         accountReady: true,
         databaseReady: true,
       };

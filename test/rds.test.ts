@@ -446,3 +446,193 @@ it("rejects a combined storage and serverless change at the HTTP boundary", asyn
     cloud.close();
   }
 });
+
+it("manages SSL through the DB proxy API for Serverless .rwlb. endpoints", async () => {
+  const cloud = await mockAlibabaCloud();
+  cloud.settings.rdsProxyEndpoint = true;
+  cloud.settings.rdsPgDatabaseGrants = true;
+  const state = Alchemy.inMemoryState();
+  const password = Redacted.make(randomUUID());
+  const stack = (enabled?: boolean) =>
+    Alchemy.Stack(
+      "ProxySsl",
+      { providers: Aliyun.providers(cloud.credentials), state },
+      Effect.gen(function* () {
+        const db = yield* Aliyun.RDS.ServerlessPostgres("Database", {
+          database: "demo",
+          username: "app",
+          vpcId: "test-vpc",
+          vSwitchId: "test-switch",
+          zoneId: "test-zone",
+          securityIps: ["10.2.1.0/24"],
+          password,
+          ssl: enabled === undefined ? undefined : { enabled },
+        });
+        return { sslEnabled: db.sslEnabled, host: db.vpcHost, id: db.instanceId };
+      }),
+    );
+  const deploy = (enabled?: boolean) =>
+    run(
+      Alchemist.plan({ stack: stack(enabled), operation: "deploy", stage: "test" }).pipe(
+        Effect.flatMap(Alchemist.apply),
+      ),
+    );
+  const drift = (enabled?: boolean) =>
+    run(Alchemist.Drift.scan({ stack: stack(enabled), stage: "test" }));
+  try {
+    const initial = await deploy(false);
+    expect(initial.host).toMatch(/\.rwlb\./);
+    expect(initial.sslEnabled).toBe(false);
+    expect(cloud.actions).not.toContain("ModifyDBInstanceSSL");
+    expect(cloud.actions).not.toContain("ModifyDbProxyInstanceSsl");
+
+    // Simulate Alibaba Cloud's real SSL_MODIFYING transition (including transient omitted endpoints).
+    const proxyEndpoint = {
+      DBProxyConnectStringItems: {
+        DBProxyConnectStringItems: [
+          { DBProxyConnectString: initial.host, DBProxyEndpointName: initial.id },
+        ],
+      },
+    };
+    cloud.proxyStatusResponses.push(
+      { DBProxyInstanceStatus: "Running", ...proxyEndpoint },
+      { DBProxyInstanceStatus: "SSL_MODIFYING" },
+      { DBProxyInstanceStatus: "Running", ...proxyEndpoint },
+    );
+    const enabledOut = await deploy(true);
+    expect(enabledOut.sslEnabled).toBe(true);
+    expect(cloud.actions).not.toContain("ModifyDBInstanceSSL");
+    expect(cloud.proxySslChanges.map((call) => call.DbProxySslEnabled)).toEqual(["1"]);
+    expect(Alchemist.Drift.hasDrift(await drift(true))).toBe(false);
+
+    // Re-deploying with SSL still enabled must be a no-op.
+    await deploy(true);
+    expect(cloud.proxySslChanges).toHaveLength(1);
+
+    // Mid-modification proxy status (even without endpoints listed) reports SSL drift.
+    cloud.proxyStatusResponses.push({ DBProxyInstanceStatus: "SSL_MODIFYING" });
+    expect((await drift(true)).resources[0]).toMatchObject({
+      status: "drifted",
+      actual: { sslEnabled: false },
+    });
+
+    // Expired cert for the matching host triggers drift and renews with DbProxySslEnabled=2.
+    const row = cloud.db.get(initial.id);
+    if (!row) throw Error("Missing fixture");
+    row.ProxySSLExpiredTime = "2020-01-01T00:00:00Z";
+    const expiredScan = await drift(true);
+    expect(expiredScan.resources[0]).toMatchObject({
+      status: "drifted",
+      actual: { sslEnabled: false },
+    });
+    await run(Alchemist.Drift.execute(expiredScan));
+    expect(cloud.proxySslChanges.map((call) => call.DbProxySslEnabled)).toEqual(["1", "2"]);
+    expect(Alchemist.Drift.hasDrift(await drift(true))).toBe(false);
+
+    // Wrong CN cert when SSL is enabled triggers drift and rebinds with DbProxySslEnabled=1.
+    row.ProxySSLHost = "other.rwlb.cnhk.rds.aliyuncs.com";
+    const wrongCnEnabledScan = await drift(true);
+    expect(wrongCnEnabledScan.resources[0]).toMatchObject({
+      status: "drifted",
+      actual: { sslEnabled: false },
+    });
+    await run(Alchemist.Drift.execute(wrongCnEnabledScan));
+    expect(cloud.proxySslChanges.map((call) => call.DbProxySslEnabled)).toEqual(["1", "2", "1"]);
+    expect(row.ProxySSLHost).toBe(initial.host);
+    expect(Alchemist.Drift.hasDrift(await drift(true))).toBe(false);
+
+    // Disabling proxy SSL clears the certificate cleanly.
+    const disabledOut = await deploy(false);
+    expect(disabledOut.sslEnabled).toBe(false);
+    expect(cloud.proxySslChanges.map((call) => call.DbProxySslEnabled)).toEqual([
+      "1",
+      "2",
+      "1",
+      "0",
+    ]);
+    expect(Alchemist.Drift.hasDrift(await drift(false))).toBe(false);
+
+    // Wrong CN cert when SSL is disabled must still report drift and disable with DbProxySslEnabled=0.
+    row.ProxySSLEnabled = "1";
+    row.ProxySSLHost = "other.rwlb.cnhk.rds.aliyuncs.com";
+    const wrongCnDisabledScan = await drift(false);
+    expect(wrongCnDisabledScan.resources[0]).toMatchObject({
+      status: "drifted",
+      actual: { sslEnabled: true },
+    });
+    await run(Alchemist.Drift.execute(wrongCnDisabledScan));
+    expect(cloud.proxySslChanges.map((call) => call.DbProxySslEnabled)).toEqual([
+      "1",
+      "2",
+      "1",
+      "0",
+      "0",
+    ]);
+    expect(Alchemist.Drift.hasDrift(await drift(false))).toBe(false);
+
+    // Pre-existing SSL_MODIFYING (with omitted endpoints) waits to settle and avoids duplicate calls.
+    row.ProxySSLEnabled = "1";
+    row.ProxySSLHost = initial.host;
+    cloud.proxyStatusResponses.push(
+      { DBProxyInstanceStatus: "SSL_MODIFYING" },
+      { DBProxyInstanceStatus: "Running", ...proxyEndpoint },
+    );
+    const settledOut = await deploy(true);
+    expect(settledOut.sslEnabled).toBe(true);
+    expect(cloud.proxySslChanges).toHaveLength(5);
+    expect(Alchemist.Drift.hasDrift(await drift(true))).toBe(false);
+  } finally {
+    cloud.close();
+  }
+}, 20000);
+
+it("reads PostgreSQL database ownership from DescribeDatabases when DescribeAccounts returns an empty list", async () => {
+  const cloud = await mockAlibabaCloud();
+  cloud.settings.rdsPgDatabaseGrants = true;
+  const state = Alchemy.inMemoryState();
+  const password = Redacted.make(randomUUID());
+  const stack = () =>
+    Alchemy.Stack(
+      "PgGrants",
+      { providers: Aliyun.providers(cloud.credentials), state },
+      Effect.gen(function* () {
+        const db = yield* Aliyun.RDS.ServerlessPostgres("Database", {
+          database: "demo",
+          username: "app",
+          vpcId: "test-vpc",
+          vSwitchId: "test-switch",
+          zoneId: "test-zone",
+          securityIps: ["10.2.1.0/24"],
+          password,
+        });
+        return { id: db.instanceId };
+      }),
+    );
+  const deploy = () =>
+    run(
+      Alchemist.plan({ stack: stack(), operation: "deploy", stage: "test" }).pipe(
+        Effect.flatMap(Alchemist.apply),
+      ),
+    );
+  const drift = () => run(Alchemist.Drift.scan({ stack: stack(), stage: "test" }));
+  try {
+    const initial = await deploy();
+    expect(Alchemist.Drift.hasDrift(await drift())).toBe(false);
+    expect(cloud.actions).not.toContain("GrantAccountPrivilege");
+
+    // Downgrading the database-level grant triggers drift and repair.
+    const row = cloud.db.get(initial.id);
+    if (!row) throw Error("Missing fixture");
+    row.AccountPrivilege = "ReadOnly";
+    const scan = await drift();
+    expect(scan.resources[0]).toMatchObject({
+      status: "drifted",
+      actual: { accountReady: false },
+    });
+    await run(Alchemist.Drift.execute(scan));
+    expect(cloud.actions.filter((a) => a === "GrantAccountPrivilege")).toHaveLength(1);
+    expect(Alchemist.Drift.hasDrift(await drift())).toBe(false);
+  } finally {
+    cloud.close();
+  }
+});

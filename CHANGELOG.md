@@ -2,6 +2,12 @@
 
 ## 0.2.0
 
+### Patch Changes
+
+- Fix `RDS.ServerlessPostgres` SSL management and database ownership detection on live Alibaba Cloud RDS PostgreSQL Serverless instances:
+  - Detect built-in database proxy endpoints (`.rwlb.*` / `ProxyType: 2`) and manage TLS via `DescribeDBProxy`, `GetDbProxyInstanceSsl`, and `ModifyDbProxyInstanceSsl` instead of `ModifyDBInstanceSSL`.
+  - Recognize PostgreSQL database ownership from `DescribeDatabases.Accounts.AccountPrivilegeInfo` (`ALL` / `DBOwner`) when `DescribeAccounts` returns an empty `DatabasePrivilege` list.
+
 ### Minor Changes
 
 - [#2](https://github.com/Fanzzzd/alchemy-aliyun/pull/2) [`0a59804`](https://github.com/Fanzzzd/alchemy-aliyun/commit/0a598040441f839f5b1e43293102224d03027dea) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - Add KMS, Message Service, Log Service, certificates and Container Registry.

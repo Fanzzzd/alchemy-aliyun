@@ -234,11 +234,14 @@ Operations of a deployment, and the permission each one needs:
 | DescribeAccounts | `rds:DescribeAccounts` | `acs:rds:{region}:{account}:dbinstance/{DBInstanceId}` |
 | DescribeDBInstanceAttribute | `rds:DescribeDBInstanceAttribute` | `acs:rds:{region}:{account}:dbinstance/{DBInstanceId}` |
 | DescribeDBInstanceSSL | `rds:DescribeDBInstanceSSL` | `acs:rds:{region}:{account}:dbinstance/{DBInstanceId}` |
+| DescribeDBProxy | `rds:DescribeDBProxy` | `acs:rds:{region}:{account}:dbinstance/{DBInstanceId}` |
 | DescribeDatabases | `rds:DescribeDatabases` | `acs:rds:{region}:{account}:dbinstance/{DBInstanceId}` |
+| GetDbProxyInstanceSsl | `rds:GetDbProxyInstanceSsl` | `acs:rds:{region}:{account}:dbinstance/{DbInstanceId}` |
 | GrantAccountPrivilege | `rds:GrantAccountPrivilege` | `acs:rds:{region}:{account}:dbinstance/{DBInstanceId}` |
 | ModifyDBInstanceDeletionProtection | `rds:ModifyDBInstanceDeletionProtection` | `acs:rds:{region}:{account}:dbinstance/{DBInstanceId}` |
 | ModifyDBInstanceSSL | `rds:ModifyDBInstanceSSL` | `acs:rds:{region}:{account}:dbinstance/{DBInstanceId}` |
 | ModifyDBInstanceSpec | `rds:ModifyDBInstanceSpec` | `acs:rds:{region}:{account}:dbinstance/{DBInstanceId}` |
+| ModifyDbProxyInstanceSsl | `rds:ModifyDbProxyInstanceSsl` | `acs:rds:{region}:{account}:dbinstance/{DbInstanceId}` |
 | ModifySecurityIps | `rds:ModifySecurityIps` | `acs:rds:{region}:{account}:dbinstance/{DBInstanceId}` |
 | ResetAccountPassword | `rds:ResetAccountPassword` | `acs:rds:{region}:{account}:dbinstance/{DBInstanceId}` |
 

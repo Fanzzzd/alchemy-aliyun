@@ -115,6 +115,27 @@ export async function mockAlibabaCloud() {
     CAType?: string | null;
     LastModifyStatus?: string | null;
   }> = [];
+  const proxyStatusResponses: Array<{
+    DBProxyInstanceStatus?: string | null;
+    DBProxyConnectStringItems?: {
+      DBProxyConnectStringItems?: Array<{
+        DBProxyConnectString?: string | null;
+        DBProxyEndpointName?: string | null;
+      }>;
+    };
+  }> = [];
+  const proxySslResponses: Array<{
+    DbProxyCertListItems?: {
+      DbProxyCertListItems?: Array<{
+        EndpointName?: string | null;
+        CertCommonName?: string | null;
+        SslExpiredTime?: string | null;
+      }>;
+    };
+  }> = [];
+  const proxySslChanges: Form[] = [];
+  const futureSslExpiry = () =>
+    new Date(Date.now() + 365 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z");
   const tagCalls: Row[] = [];
   let serial = 0;
   const id = () => String(++serial);
@@ -137,6 +158,9 @@ export async function mockAlibabaCloud() {
     omitPrivileges: false,
     omitStorageType: false,
     lagSpec: false,
+    /** Emulate RDS PostgreSQL Serverless's built-in database proxy endpoint (.rwlb.) and DB-level grants. */
+    rdsProxyEndpoint: false,
+    rdsPgDatabaseGrants: false,
     /** Hold RAM users and role sessions to their policies. The account's own key may do anything. */
     enforceRam: true,
   };
@@ -634,9 +658,13 @@ export async function mockAlibabaCloud() {
       if (!db.has(DBInstanceId)) db.set(DBInstanceId, { ...p, DBInstanceId, SSLEnabled: "off" });
       return ok({ DBInstanceId });
     }
-    if (p.DBInstanceId) {
-      const r = db.get(p.DBInstanceId);
+    const dbInstanceId = p.DBInstanceId ?? p.DbInstanceId;
+    if (dbInstanceId) {
+      const r = db.get(dbInstanceId);
       if (!r) return fail(res, 404, "InvalidDBInstanceId.NotFound");
+      const rdsHost = settings.rdsProxyEndpoint
+        ? `${r.DBInstanceId}.rwlb.cnhk.rds.aliyuncs.com`
+        : `${r.DBInstanceId}.internal`;
       if (action === "CreateAccount") {
         if (r.AccountName === p.AccountName) return fail(res, 400, "AccountAlreadyExists");
         delete r.AccountPrivilege;
@@ -667,7 +695,7 @@ export async function mockAlibabaCloud() {
                       ? undefined
                       : {
                           DatabasePrivilege:
-                            r.DBName && r.AccountPrivilege
+                            !settings.rdsPgDatabaseGrants && r.DBName && r.AccountPrivilege
                               ? [
                                   {
                                     DBName: r.DBName,
@@ -684,21 +712,106 @@ export async function mockAlibabaCloud() {
       if (action === "DescribeDatabases")
         return ok({
           Databases: {
-            Database: r.DBName ? [{ DBName: r.DBName, DBStatus: "Running" }] : [],
+            Database: r.DBName
+              ? [
+                  {
+                    DBName: r.DBName,
+                    DBStatus: "Running",
+                    ...(settings.rdsPgDatabaseGrants
+                      ? {
+                          Accounts: {
+                            AccountPrivilegeInfo:
+                              r.AccountName && r.AccountPrivilege
+                                ? [
+                                    {
+                                      Account: r.AccountName,
+                                      AccountPrivilege:
+                                        r.AccountPrivilege === "DBOwner"
+                                          ? "ALL"
+                                          : r.AccountPrivilege,
+                                    },
+                                  ]
+                                : [],
+                          },
+                        }
+                      : {}),
+                  },
+                ]
+              : [],
           },
         });
+      if (action === "DescribeDBProxy") {
+        if (!settings.rdsProxyEndpoint) return fail(res, 404, "Proxy.NotFound");
+        return ok(
+          proxyStatusResponses.shift() ?? {
+            DBProxyServiceStatus: "Startup",
+            DBProxyInstanceStatus: r.ProxyStatus ?? "Running",
+            DBProxyConnectStringItems: {
+              DBProxyConnectStringItems: [
+                {
+                  DBProxyConnectString: rdsHost,
+                  DBProxyEndpointName: r.DBInstanceId,
+                },
+              ],
+            },
+          },
+        );
+      }
+      if (action === "GetDbProxyInstanceSsl") {
+        if (!settings.rdsProxyEndpoint || !p.DbInstanceId || !p.RegionId)
+          return fail(res, 400, "InvalidProxySslRead");
+        return ok(
+          proxySslResponses.shift() ?? {
+            DbProxyCertListItems: {
+              DbProxyCertListItems:
+                r.ProxySSLEnabled === "1"
+                  ? [
+                      {
+                        EndpointName: r.DBInstanceId,
+                        EndpointType: "Primary",
+                        CertCommonName: r.ProxySSLHost ?? rdsHost,
+                        SslExpiredTime: r.ProxySSLExpiredTime || futureSslExpiry(),
+                      },
+                    ]
+                  : [],
+            },
+          },
+        );
+      }
+      if (action === "ModifyDbProxyInstanceSsl") {
+        if (
+          !settings.rdsProxyEndpoint ||
+          p.DbProxyEndpointId !== r.DBInstanceId ||
+          p.DbProxyConnectString !== rdsHost ||
+          !["0", "1", "2"].includes(p.DbProxySslEnabled) ||
+          !p.RegionId
+        )
+          return fail(res, 400, "InvalidProxySSL");
+        if (
+          p.DbProxySslEnabled === "2" &&
+          (r.ProxySSLEnabled !== "1" || (r.ProxySSLHost ?? rdsHost) !== p.DbProxyConnectString)
+        )
+          return fail(res, 400, "InvalidProxySSLRenew");
+        proxySslChanges.push(p);
+        r.ProxySSLEnabled = p.DbProxySslEnabled === "0" ? "0" : "1";
+        r.ProxySSLHost = p.DbProxySslEnabled === "0" ? "" : p.DbProxyConnectString;
+        r.ProxySSLExpiredTime = p.DbProxySslEnabled === "0" ? "" : futureSslExpiry();
+        r.ProxyStatus = "Running";
+        return ok();
+      }
       if (action === "DescribeDBInstanceSSL")
         return ok(
           sslResponses.shift() ?? {
-            SSLEnabled: r.SSLEnabled,
-            CAType: r.CAType,
-            ConnectionString: r.ConnectionString,
+            SSLEnabled: settings.rdsProxyEndpoint ? "off" : r.SSLEnabled,
+            CAType: settings.rdsProxyEndpoint ? "" : r.CAType,
+            ConnectionString: settings.rdsProxyEndpoint ? "" : r.ConnectionString,
             LastModifyStatus: r.LastModifyStatus,
           },
         );
       if (action === "ModifyDBInstanceSSL") {
+        if (settings.rdsProxyEndpoint) return fail(res, 404, "InvalidConnectionString.NotFound");
         if (
-          p.ConnectionString !== r.DBInstanceId + ".internal" ||
+          p.ConnectionString !== rdsHost ||
           !["1", "0"].includes(p.SSLEnabled) ||
           (p.SSLEnabled === "1" && p.CAType !== "aliyun")
         )
@@ -712,10 +825,10 @@ export async function mockAlibabaCloud() {
       if (action === "DescribeDBInstanceAttribute") {
         const snapshot = { ...r };
         const config = scaling.parse(JSON.parse(snapshot.ServerlessConfig));
-        const next = pending.get(p.DBInstanceId);
+        const next = pending.get(dbInstanceId);
         if (next) {
           Object.assign(r, next);
-          pending.delete(p.DBInstanceId);
+          pending.delete(dbInstanceId);
         }
         return ok({
           Items: {
@@ -737,7 +850,8 @@ export async function mockAlibabaCloud() {
                       AutoPause: config.AutoPause,
                       SwitchForce: config.SwitchForce,
                     },
-                ConnectionString: r.DBInstanceId + ".internal",
+                ConnectionString: rdsHost,
+                ...(settings.rdsProxyEndpoint ? { ProxyType: 2 } : {}),
                 Port: "5432",
                 DeletionProtection: r.DeletionProtection === "true",
               },
@@ -935,6 +1049,9 @@ export async function mockAlibabaCloud() {
     stalled: stalled.promise,
     specChanges,
     sslResponses,
+    proxyStatusResponses,
+    proxySslResponses,
+    proxySslChanges,
     tagCalls,
     fc,
     dns,
