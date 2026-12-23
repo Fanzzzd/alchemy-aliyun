@@ -1,6 +1,6 @@
 {
   "name": "alchemy-aliyun",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Alibaba Cloud (Aliyun) provider for Alchemy v2 and Effect v4: OSS, RAM, VPC and NAT gateways, RDS Serverless PostgreSQL, Tair (Redis), Function Compute 3.0, AliDNS, KMS, Message Service, Log Service, certificates and Container Registry, least-privilege runtime bindings, and encrypted OSS state.",
   "type": "module",
   "license": "MIT",

@@ -1,5 +1,11 @@
 # alchemy-aliyun
 
+## 0.2.1
+
+### Patch Changes
+
+- [`7f94efc`](https://github.com/Fanzzzd/alchemy-aliyun/commit/7f94efc8dab0e881a57ed0a4449698421b505a07) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - Retry transient Alibaba Cloud FC `409 ConcurrentUpdateError` responses with bounded backoff without retrying other `409` conflicts.
+
 ## 0.2.0
 
 ### Patch Changes
