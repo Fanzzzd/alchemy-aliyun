@@ -102,6 +102,7 @@ const schema = z.object({
   functionName: z.string(),
   functionId: z.string(),
   runtime: z.string(),
+  role: z.string().nullish(),
   state: z.string().nullish(),
   lastUpdateStatus: z.string().nullish(),
   lastModifiedTime: z.string(),
@@ -111,7 +112,10 @@ const schema = z.object({
   cpu: z.number().nullish(),
   timeout: z.number().nullish(),
 });
-type Attributes = Omit<z.infer<typeof schema>, "functionArn" | "codeChecksum" | "state"> & {
+type Attributes = Omit<
+  z.infer<typeof schema>,
+  "functionArn" | "codeChecksum" | "state" | "role"
+> & {
   state: string;
   arn: string;
   region: string;
@@ -137,22 +141,28 @@ export const codeDigest = (code?: Code) =>
       ));
 export const cnameTarget = endpointHost.fc;
 const path = "/functions";
-const get = Effect.fn(function* (c: Client, name: string) {
+const getRow = Effect.fn(function* (c: Client, name: string) {
   const row = yield* optional(c.fc("GetFunction", "GET", path + "/" + name, undefined, schema));
   if (!row) return;
-  const { functionArn, state, ...rest } = row;
+  const { functionArn, state, role, ...rest } = row;
   return {
-    ...rest,
-    state: state?.trim() || "Active",
-    region: c.region,
-    cnameTarget: cnameTarget(yield* c.accountId, c.region),
-    arn: functionArn ?? `acs:fc:${c.region}:${yield* c.accountId}:functions/${name}`,
-    codeChecksum: row.codeChecksum ?? "",
+    role: role ?? "",
+    attributes: {
+      ...rest,
+      state: state?.trim() || "Active",
+      region: c.region,
+      cnameTarget: cnameTarget(yield* c.accountId, c.region),
+      arn: functionArn ?? `acs:fc:${c.region}:${yield* c.accountId}:functions/${name}`,
+      codeChecksum: row.codeChecksum ?? "",
+    } satisfies Attributes,
   };
 });
+const get = (c: Client, name: string) => getRow(c, name).pipe(Effect.map((r) => r?.attributes));
 /** Whether Function Compute is still applying a create or an update. */
 const isUpdating = (fn: { state?: string | null; lastUpdateStatus?: string | null }) =>
   fn.state === "Pending" || fn.lastUpdateStatus === "InProgress";
+const isFailed = (fn: { state?: string | null; lastUpdateStatus?: string | null }) =>
+  fn.state === "Failed" || fn.lastUpdateStatus === "Failed";
 /** The role a function has now, and whether it is done with every change. */
 const liveRole = (c: Client, name: string) =>
   optional(
@@ -338,13 +348,19 @@ export const functionProvider = provider(Function, (client) => ({
             },
             z.unknown(),
           );
-        const result = yield* poll(
+        const expectedRole = (role ?? "").toLowerCase();
+        const roleChanged = Boolean(oldRole) && expectedRole !== oldRole!.toLowerCase();
+        const settled = yield* poll(
           "FC function deployment",
-          get(c, name),
-          (r) => !!r && !isUpdating(r),
+          getRow(c, name),
+          (r) =>
+            !!r &&
+            (isFailed(r.attributes) ||
+              (!isUpdating(r.attributes) &&
+                (!roleChanged || r.role.toLowerCase() === expectedRole))),
         );
-        if (!result || result.state === "Failed" || result.lastUpdateStatus === "Failed")
-          return yield* invalid("FC function deployment failed");
+        const result = settled?.attributes;
+        if (!result || isFailed(result)) return yield* invalid("FC function deployment failed");
         return result;
       });
       const result = yield* ramBinding

@@ -116,21 +116,58 @@ describe("function settings", () => {
     }),
   );
   it(
-    "accepts null state from FC 3.0 GetFunction on custom runtimes",
+    "accepts null state and lastUpdateStatus from FC 3.0 GetFunction and waits for role migration",
     inCloud(async (w) => {
       w.cloud.settings.nullFunctionState = true;
-      const stack = FC.Function("Web", {
-        functionName: "web-null-state",
-        runtime: "custom.debian12",
-        handler: "index.handler",
-        code: { zipFile: Buffer.from("ok").toString("base64") },
-        customRuntimeConfig: { command: ["node", "server.js"], port: 3000 },
+      let targetRole: "blue" | "green" = "blue";
+      const stack = Effect.gen(function* () {
+        const blue = yield* Aliyun.RAM.Role("Blue", {
+          roleName: "fc-null-state-blue",
+          trustService: "fc.aliyuncs.com",
+        });
+        const green = yield* Aliyun.RAM.Role("Green", {
+          roleName: "fc-null-state-green",
+          trustService: "fc.aliyuncs.com",
+        });
+        const bucket = yield* Aliyun.OSS.Bucket("Bucket", {
+          bucketName: "fc-null-state-bucket",
+          forceDestroy: true,
+        });
+        const fn = yield* FC.Function(
+          "Web",
+          Effect.gen(function* () {
+            yield* Aliyun.OSS.PutObject(bucket);
+            return {
+              functionName: "web-null-state",
+              runtime: "custom.debian12" as const,
+              handler: "index.handler",
+              ramRole: targetRole === "blue" ? blue : green,
+              code: { zipFile: Buffer.from("ok").toString("base64") },
+              customRuntimeConfig: { command: ["node", "server.js"], port: 3000 },
+            };
+          }).pipe(Effect.provide(Aliyun.OSS.bindings)),
+        );
+        return { state: fn.state, functionName: fn.functionName, blueArn: blue.arn };
       });
       const first = await w.deploy(stack);
-      expect(first.summary.create).toBe(1);
+      expect(first.summary.create).toBe(4);
       expect(first.outputs).toMatchObject({ state: "Active", functionName: "web-null-state" });
-      expect((await w.deploy(stack)).summary.noop).toBe(1);
+      expect((await w.deploy(stack)).summary.noop).toBe(4);
       expect((await w.drift(stack)).resources.filter((r) => r.status !== "in-sync")).toEqual([]);
+
+      // During role migration with both status fields null, GetFunction may briefly report the old role.
+      targetRole = "green";
+      w.cloud.settings.lagFunctionRoles.push(first.outputs.blueArn);
+      const since = w.cloud.actions.length;
+      const migrated = await w.deploy(stack);
+      expect(migrated.summary.update).toBe(1);
+      const actions = w.cloud.actions.slice(since);
+      const getIndices = actions
+        .map((a, i) => (a === "GetFunction" ? i : -1))
+        .filter((i) => i >= 0);
+      const detachIndex = actions.indexOf("DetachPolicyFromRole");
+      expect(getIndices.length).toBeGreaterThanOrEqual(2);
+      expect(detachIndex).toBeGreaterThan(getIndices[1]);
       await w.destroy(stack);
     }),
   );

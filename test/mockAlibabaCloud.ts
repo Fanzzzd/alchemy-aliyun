@@ -161,8 +161,10 @@ export async function mockAlibabaCloud() {
     /** Emulate RDS PostgreSQL Serverless's built-in database proxy endpoint (.rwlb.) and DB-level grants. */
     rdsProxyEndpoint: false,
     rdsPgDatabaseGrants: false,
-    /** Emulate FC 3.0 GetFunction returning null state on custom runtimes. */
+    /** Emulate FC 3.0 GetFunction returning null state and lastUpdateStatus on custom runtimes. */
     nullFunctionState: false,
+    /** One-shot role override(s) returned by GetFunction before returning the updated role. */
+    lagFunctionRoles: [] as string[],
     /** Hold RAM users and role sessions to their policies. The account's own key may do anything. */
     enforceRam: true,
   };
@@ -631,7 +633,7 @@ export async function mockAlibabaCloud() {
         lastModifiedTime: "2026-01-02T03:04:05Z",
         codeChecksum: null,
         functionArn: null,
-        lastUpdateStatus: "Successful",
+        lastUpdateStatus: settings.nullFunctionState ? null : "Successful",
         qualifier: p.qualifier ?? null,
         triggerId: id(),
         httpTrigger:
@@ -648,7 +650,11 @@ export async function mockAlibabaCloud() {
       for (const name of fc.keys())
         if (name === key || (kind === "Function" && name.startsWith(key + "/"))) fc.delete(name);
     } else if (action.startsWith("Update")) Object.assign(current, p);
-    return res.end(JSON.stringify(fc.get(key) ?? {}));
+    const out = fc.get(key) ?? {};
+    if (action === "GetFunction" && settings.lagFunctionRoles.length) {
+      return res.end(JSON.stringify({ ...out, role: settings.lagFunctionRoles.shift() }));
+    }
+    return res.end(JSON.stringify(out));
   }
   function rpc(action: string, p: Form, res: ServerResponse) {
     const ok = (data: unknown = {}) => res.end(JSON.stringify(data));
