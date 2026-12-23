@@ -102,7 +102,7 @@ const schema = z.object({
   functionName: z.string(),
   functionId: z.string(),
   runtime: z.string(),
-  state: z.string(),
+  state: z.string().nullish(),
   lastUpdateStatus: z.string().nullish(),
   lastModifiedTime: z.string(),
   codeChecksum: z.string().nullish(),
@@ -111,7 +111,8 @@ const schema = z.object({
   cpu: z.number().nullish(),
   timeout: z.number().nullish(),
 });
-type Attributes = Omit<z.infer<typeof schema>, "functionArn" | "codeChecksum"> & {
+type Attributes = Omit<z.infer<typeof schema>, "functionArn" | "codeChecksum" | "state"> & {
+  state: string;
   arn: string;
   region: string;
   codeChecksum: string;
@@ -139,9 +140,10 @@ const path = "/functions";
 const get = Effect.fn(function* (c: Client, name: string) {
   const row = yield* optional(c.fc("GetFunction", "GET", path + "/" + name, undefined, schema));
   if (!row) return;
-  const { functionArn, ...rest } = row;
+  const { functionArn, state, ...rest } = row;
   return {
     ...rest,
+    state: state?.trim() || "Active",
     region: c.region,
     cnameTarget: cnameTarget(yield* c.accountId, c.region),
     arn: functionArn ?? `acs:fc:${c.region}:${yield* c.accountId}:functions/${name}`,

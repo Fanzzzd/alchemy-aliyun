@@ -161,6 +161,8 @@ export async function mockAlibabaCloud() {
     /** Emulate RDS PostgreSQL Serverless's built-in database proxy endpoint (.rwlb.) and DB-level grants. */
     rdsProxyEndpoint: false,
     rdsPgDatabaseGrants: false,
+    /** Emulate FC 3.0 GetFunction returning null state on custom runtimes. */
+    nullFunctionState: false,
     /** Hold RAM users and role sessions to their policies. The account's own key may do anything. */
     enforceRam: true,
   };
@@ -625,7 +627,7 @@ export async function mockAlibabaCloud() {
       fc.set(key, {
         ...p,
         functionId: id(),
-        state: "Active",
+        state: settings.nullFunctionState ? null : "Active",
         lastModifiedTime: "2026-01-02T03:04:05Z",
         codeChecksum: null,
         functionArn: null,

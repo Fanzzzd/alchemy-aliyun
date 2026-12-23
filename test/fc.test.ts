@@ -115,6 +115,25 @@ describe("function settings", () => {
       expect(w.cloud.fc.size).toBe(0);
     }),
   );
+  it(
+    "accepts null state from FC 3.0 GetFunction on custom runtimes",
+    inCloud(async (w) => {
+      w.cloud.settings.nullFunctionState = true;
+      const stack = FC.Function("Web", {
+        functionName: "web-null-state",
+        runtime: "custom.debian12",
+        handler: "index.handler",
+        code: { zipFile: Buffer.from("ok").toString("base64") },
+        customRuntimeConfig: { command: ["node", "server.js"], port: 3000 },
+      });
+      const first = await w.deploy(stack);
+      expect(first.summary.create).toBe(1);
+      expect(first.outputs).toMatchObject({ state: "Active", functionName: "web-null-state" });
+      expect((await w.deploy(stack)).summary.noop).toBe(1);
+      expect((await w.drift(stack)).resources.filter((r) => r.status !== "in-sync")).toEqual([]);
+      await w.destroy(stack);
+    }),
+  );
 });
 
 describe("InvokeFunction", () => {
