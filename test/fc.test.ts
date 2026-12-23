@@ -157,7 +157,8 @@ describe("function settings", () => {
 
       // During role migration with both status fields null, GetFunction may briefly report the old role.
       targetRole = "green";
-      w.cloud.settings.lagFunctionRoles.push(first.outputs.blueArn);
+      const blueArn = (first.outputs as { blueArn: string }).blueArn;
+      w.cloud.settings.lagFunctionRoles.push(blueArn);
       const since = w.cloud.actions.length;
       const migrated = await w.deploy(stack);
       expect(migrated.summary.update).toBe(1);
