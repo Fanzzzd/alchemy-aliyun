@@ -74,12 +74,15 @@ const isThrottled = ({ status, code }: Details) =>
   status === 429 ||
   code.startsWith("Throttling") ||
   /^(?:QpsLimitExceeded|(?:Project|Shard)?(?:Read|Write)QuotaExceed)$/.test(code);
+/** Whether Function Compute rejected a concurrent mutation before applying it. */
+const isConcurrentUpdate = ({ status, code }: Details) =>
+  status === 409 && code === "ConcurrentUpdateError";
 const transient = (d: Details, idempotent = false) => {
   const { status, code } = d;
   // It may have taken effect, even if the server says that it came too fast.
   if (d.uncertain && !idempotent) return false;
   if (status === 0) return code === "TransportError";
-  if (isThrottled(d)) return true;
+  if (isThrottled(d) || isConcurrentUpdate(d)) return true;
   if ([401, 403, 404, 409, 412].includes(status)) return false;
   return (
     idempotent &&
@@ -134,7 +137,9 @@ export const retryTransient = <A, E, R>(effect: Effect.Effect<A, E, R>, idempote
     schedule: Schedule.exponential("200 millis").pipe(Schedule.jittered),
     times: 4,
     again: (e) =>
-      (e instanceof AliyunApiError || e instanceof AliyunThrottledError) &&
+      (e instanceof AliyunApiError ||
+        e instanceof AliyunThrottledError ||
+        e instanceof AliyunConflictError) &&
       transient(e, idempotent),
   });
 export const poll = <A, E, R>(

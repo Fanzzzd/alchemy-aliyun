@@ -4,7 +4,7 @@ import * as Alchemist from "alchemy/Alchemist";
 import * as Output from "alchemy/Output";
 import * as DNS from "alchemy/DNS/Adapter";
 import { Effect, Fiber, Layer, Redacted } from "effect";
-import { FetchHttpClient, HttpClient } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 import { TestClock } from "effect/testing";
 import { z } from "zod";
 import * as Aliyun from "../src/index.ts";
@@ -909,3 +909,88 @@ it("reads persisted FC identifiers, normalizes JWT JSON and handles nullable rou
       }),
     );
   }));
+it("retries FC 409 ConcurrentUpdateError with bounded backoff without retrying other 409 conflicts", async () => {
+  const runCase = (responses: ReadonlyArray<{ status: number; body: Record<string, unknown> }>) => {
+    let attempts = 0;
+    const clientLayer = Layer.succeed(
+      HttpClient.HttpClient,
+      HttpClient.make((req) =>
+        Effect.sync(() => {
+          const reply = responses[Math.min(attempts, responses.length - 1)]!;
+          attempts += 1;
+          return HttpClientResponse.fromWeb(
+            req,
+            new Response(JSON.stringify(reply.body), {
+              status: reply.status,
+              headers: { "content-type": "application/json" },
+            }),
+          );
+        }),
+      ),
+    );
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const c = yield* (yield* Aliyun.AliyunEnvironment)();
+        const fiber = yield* Effect.forkChild(
+          Effect.result(
+            c.fc(
+              "CreateTrigger",
+              "POST",
+              "/functions/app/triggers",
+              { triggerName: "http", triggerType: "http" },
+              z.object({ triggerName: z.string() }),
+            ),
+          ),
+        );
+        for (let i = 0; i < 6; i++) yield* TestClock.adjust("5 seconds");
+        const result = yield* Fiber.join(fiber);
+        return { attempts, result };
+      }).pipe(
+        Effect.provide(
+          Aliyun.AliyunEnvironment.layer({
+            accessKeyId: "test-ak",
+            accessKeySecret: Redacted.make("test-sk"),
+            accountId: "123456",
+            region: "cn-hongkong",
+          }),
+        ),
+        Effect.provide(clientLayer),
+        Effect.provide(TestClock.layer()),
+      ),
+    );
+  };
+
+  // 1. Transient 409 ConcurrentUpdateError recovers on a subsequent attempt.
+  const recovered = await runCase([
+    { status: 409, body: { Code: "ConcurrentUpdateError", Message: "Function is updating" } },
+    { status: 409, body: { Code: "ConcurrentUpdateError", Message: "Function is updating" } },
+    { status: 200, body: { triggerName: "http" } },
+  ]);
+  expect(recovered.attempts).toBe(3);
+  expect(recovered.result._tag).toBe("Success");
+  if (recovered.result._tag === "Success") {
+    expect(recovered.result.success).toEqual({ triggerName: "http" });
+  }
+
+  // 2. Persistent 409 ConcurrentUpdateError exhausts 4 retries (5 attempts total) and surfaces AliyunConflictError.
+  const exhausted = await runCase([
+    { status: 409, body: { Code: "ConcurrentUpdateError", Message: "Function is updating" } },
+  ]);
+  expect(exhausted.attempts).toBe(5);
+  expect(exhausted.result._tag).toBe("Failure");
+  if (exhausted.result._tag === "Failure") {
+    expect(exhausted.result.failure).toBeInstanceOf(Aliyun.AliyunConflictError);
+    expect(exhausted.result.failure).toMatchObject({ status: 409, code: "ConcurrentUpdateError" });
+  }
+
+  // 3. Other 409 conflicts (e.g. ResourceConflict) must fail immediately with zero retries.
+  const conflict = await runCase([
+    { status: 409, body: { Code: "ResourceConflict", Message: "Trigger already exists" } },
+  ]);
+  expect(conflict.attempts).toBe(1);
+  expect(conflict.result._tag).toBe("Failure");
+  if (conflict.result._tag === "Failure") {
+    expect(conflict.result.failure).toBeInstanceOf(Aliyun.AliyunConflictError);
+    expect(conflict.result.failure).toMatchObject({ status: 409, code: "ResourceConflict" });
+  }
+});
